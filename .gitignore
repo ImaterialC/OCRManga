@@ -1,0 +1,25 @@
+
+# External repositories - temporary exclusion
+/manga-image-translator/
+/manga-image-translator-chrome-extension/
+
+# Python environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Node.js dependencies
+node_modules/
+
+# Runtime artifacts
+*.log
+*.tmp
+
+# Local secrets
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/
