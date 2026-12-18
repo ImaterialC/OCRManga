@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>OCRManga Settings &amp; Pairing</title>
+  <link rel="stylesheet" href="../shared/ui.css">
+</head>
+<body class="options-body">
+  <header>
+    <h1>OCRManga Translator — M2 Configuration &amp; Diagnostics</h1>
+  </header>
+
+  <div id="options-status" class="status-banner" role="status" aria-live="polite">
+    Loading extension status...
+  </div>
+
+  <section class="card" aria-labelledby="pairing-section-title">
+    <h2 id="pairing-section-title">1. Local Backend Pairing &amp; Trust Identity</h2>
+    <div class="kv-grid" style="margin-bottom: 12px;">
+      <span class="kv-label">Extension Origin</span>
+      <span id="opt-ext-origin" class="kv-val">-</span>
+      <span class="kv-label">Model Fingerprint</span>
+      <span id="opt-model-fp" class="kv-val">-</span>
+      <span class="kv-label">Installed Models</span>
+      <span id="opt-models-inv" class="kv-val">-</span>
+    </div>
+
+    <form id="opt-pair-form" novalidate>
+      <div class="field">
+        <label for="opt-backend-url">Backend URL</label>
+        <input id="opt-backend-url" type="url" required autocorrect="off" autocapitalize="none" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="opt-api-token">API Token</label>
+        <div class="input-row">
+          <input id="opt-api-token" type="password" required autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          <button id="opt-toggle-token" type="button" aria-pressed="false">Show</button>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">Pair / Update Token</button>
+        <button id="opt-unpair-btn" type="button" class="danger">Unpair</button>
+        <button id="opt-refresh-btn" type="button">Refresh Status</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="preset-section-title">
+    <h2 id="preset-section-title">2. Verified Offline Sugoi Configuration</h2>
+    <p class="hint">
+      Constrained to locally cached offline models (CTD + MangaOCR + Sugoi JA-&gt;ENG). Uncached choices are rejected.
+    </p>
+    <form id="opt-config-form" novalidate>
+      <div class="field">
+        <label for="cfg-detector">Detector</label>
+        <select id="cfg-detector" name="detector">
+          <option value="ctd">ctd (Comic Text Detector)</option>
+          <option value="none">none</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cfg-detection-size">Detection Size (px)</label>
+        <input id="cfg-detection-size" name="detection_size" type="number" min="512" max="4096" step="64" required>
+      </div>
+      <div class="field">
+        <label for="cfg-ocr">OCR Model</label>
+        <select id="cfg-ocr" name="ocr">
+          <option value="mocr">mocr (MangaOCR)</option>
+          <option value="48px">48px</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cfg-translator">Translator</label>
+        <select id="cfg-translator" name="translator">
+          <option value="sugoi">sugoi (Offline JA -&gt; ENG)</option>
+          <option value="none">none</option>
+          <option value="original">original</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cfg-alignment">Text Alignment</label>
+        <select id="cfg-alignment" name="alignment">
+          <option value="auto">auto</option>
+          <option value="left">left</option>
+          <option value="center">center</option>
+          <option value="right">right</option>
+        </select>
+      </div>
+      <div class="field-inline">
+        <input id="cfg-rtl" name="rtl" type="checkbox">
+        <label for="cfg-rtl">Right-to-left (RTL) manga reading order</label>
+      </div>
+
+      <div class="actions">
+        <button type="submit" class="primary">Save Offline Config</button>
+        <button id="opt-reset-config-btn" type="button">Reset Canonical R2 Preset</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="perms-section-title">
+    <h2 id="perms-section-title">3. Granted Site / CDN Host Permissions</h2>
+    <p class="hint">
+      No all-URLs access is granted by default. Add only explicit manga reader or image CDN origins.
+    </p>
+    <form id="opt-perm-form" novalidate>
+      <div class="field">
+        <label for="opt-origin-input">Origin URL or Pattern (e.g. https://cdn.example.com)</label>
+        <input id="opt-origin-input" type="text" required placeholder="https://example.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">Request Origin Permission</button>
+      </div>
+    </form>
+    <ul id="opt-perms-list" style="margin-top: 10px; padding-left: 18px;"></ul>
+  </section>
+
+  <section class="card" aria-labelledby="cache-ledger-title">
+    <h2 id="cache-ledger-title">4. IndexedDB Cache &amp; Session Job Ledger</h2>
+    <div id="opt-cache-summary" class="kv-val" style="margin-bottom: 8px;">-</div>
+    <div class="actions" style="margin-bottom: 10px;">
+      <button id="opt-reconcile-btn" type="button">Reconcile Pending Jobs</button>
+      <button id="opt-clear-cache-btn" type="button" class="danger">Clear IndexedDB Cache</button>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Key Prefix</th>
+          <th>Job ID</th>
+          <th>State</th>
+          <th>Progress / Error</th>
+        </tr>
+      </thead>
+      <tbody id="opt-ledger-body"></tbody>
+    </table>
+  </section>
+
+  <script type="module" src="./options.ts"></script>
+</body>
+</html>

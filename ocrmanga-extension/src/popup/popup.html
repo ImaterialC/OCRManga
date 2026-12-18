@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>OCRManga Translator</title>
+  <link rel="stylesheet" href="../shared/ui.css">
+</head>
+<body class="popup-body">
+  <header>
+    <h1>OCRManga Translator</h1>
+  </header>
+
+  <div id="status-banner" class="status-banner" role="status" aria-live="polite">
+    Checking local backend...
+  </div>
+
+  <section class="card" aria-labelledby="runtime-heading">
+    <h2 id="runtime-heading">Backend &amp; Cache Status</h2>
+    <div class="kv-grid">
+      <span class="kv-label">Extension Origin</span>
+      <span id="ext-origin" class="kv-val">-</span>
+      <span class="kv-label">Pairing</span>
+      <span id="pairing-state" class="kv-val">-</span>
+      <span class="kv-label">Offline Mode</span>
+      <span id="offline-state" class="kv-val">-</span>
+      <span class="kv-label">Active Jobs</span>
+      <span id="active-jobs" class="kv-val">-</span>
+      <span class="kv-label">Cache</span>
+      <span id="cache-summary" class="kv-val">-</span>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="pair-heading">
+    <h2 id="pair-heading">Local Backend Pairing</h2>
+    <form id="pair-form" novalidate>
+      <div class="field">
+        <label for="backend-url">Backend URL</label>
+        <span id="backend-url-hint" class="hint">Loopback only (default http://127.0.0.1:8000)</span>
+        <input
+          id="backend-url"
+          name="backendUrl"
+          type="url"
+          required
+          aria-describedby="backend-url-hint"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+        >
+        <div class="error-msg">Enter a valid http://127.0.0.1:8000 or http://localhost:8000 URL.</div>
+      </div>
+
+      <div class="field">
+        <label for="api-token">API Token</label>
+        <span id="api-token-hint" class="hint">Stored in trusted extension storage only. Never exposed to pages.</span>
+        <div class="input-row">
+          <input
+            id="api-token"
+            name="apiToken"
+            type="password"
+            required
+            autocomplete="off"
+            aria-describedby="api-token-hint"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          >
+          <button id="toggle-token-btn" type="button" aria-pressed="false">Show</button>
+        </div>
+        <div class="error-msg">Enter the API token from %LOCALAPPDATA%\OCRManga\api_token.</div>
+      </div>
+
+      <div class="actions">
+        <button id="pair-btn" type="submit" class="primary">Pair Backend</button>
+        <button id="unpair-btn" type="button" class="danger">Unpair</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="site-perm-heading">
+    <h2 id="site-perm-heading">Active Tab Origin Permission</h2>
+    <div id="tab-origin-label" class="hint">No inspectable HTTP(S) tab selected.</div>
+    <div class="actions">
+      <button id="grant-tab-btn" type="button" disabled>Grant Site Access</button>
+      <button id="revoke-tab-btn" type="button" class="danger" disabled>Revoke Site Access</button>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="diag-heading">
+    <h2 id="diag-heading">M2 Diagnostics</h2>
+    <div class="actions">
+      <button id="test-translate-btn" type="button">Test Synthetic Translate</button>
+      <button id="reconcile-btn" type="button">Reconcile Jobs</button>
+      <button id="open-options-btn" type="button">Open Settings</button>
+    </div>
+    <img id="synthetic-preview" class="preview-img" alt="Translated synthetic test output" hidden>
+  </section>
+
+  <script type="module" src="./popup.ts"></script>
+</body>
+</html>
