@@ -19,6 +19,10 @@ import type {
   OCRMangaConfig,
   PairResponse,
   StructuredError,
+  SugoiConfigUpdatePayload,
+  SugoiServiceStatus,
+  SugoiStartResponse,
+  SugoiTestResponse,
 } from "@shared/types";
 
 export class BackendApiError extends Error {
@@ -36,6 +40,7 @@ export interface StreamEventCallbacks {
     jobId: string | null;
     subscriberId: string | null;
     idempotencyKey: string | null;
+    modelFingerprint?: string | null;
   }) => void | Promise<void>;
   onQueuePosition?: (position: number) => void;
   onWaiting?: () => void;
@@ -133,6 +138,12 @@ async function readErrorDetail(response: Response): Promise<string> {
       if (typeof parsed.detail === "string") {
         return parsed.detail;
       }
+      if (parsed.detail && typeof parsed.detail === "object") {
+        const obj = parsed.detail as { message?: unknown; code?: unknown };
+        if (typeof obj.message === "string") {
+          return typeof obj.code === "string" ? `[${obj.code}] ${obj.message}` : obj.message;
+        }
+      }
     } catch {
       // Non-JSON error body
     }
@@ -189,6 +200,58 @@ export class BackendApiClient {
       signal: AbortSignal.timeout(5_000),
     });
     return (await res.json()) as BackendHealthDetails;
+  }
+
+  async getSugoiStatus(backendUrl: string, token: string): Promise<{ status: SugoiServiceStatus; model_fingerprint: string }> {
+    const base = normalizeAndValidateBackendUrl(backendUrl);
+    const res = await this.fetchWithError(`${base}/sugoi/status`, {
+      method: "GET",
+      headers: this.authHeaders(token),
+      cache: "no-store",
+      signal: AbortSignal.timeout(5_000),
+    });
+    return (await res.json()) as { status: SugoiServiceStatus; model_fingerprint: string };
+  }
+
+  async saveSugoiConfig(
+    backendUrl: string,
+    token: string,
+    payload: SugoiConfigUpdatePayload
+  ): Promise<{ ok: boolean; status: SugoiServiceStatus; model_fingerprint: string }> {
+    const base = normalizeAndValidateBackendUrl(backendUrl);
+    const res = await this.fetchWithError(`${base}/sugoi/config`, {
+      method: "POST",
+      headers: {
+        ...this.authHeaders(token),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+    return (await res.json()) as { ok: boolean; status: SugoiServiceStatus; model_fingerprint: string };
+  }
+
+  async testSugoiConnection(backendUrl: string, token: string): Promise<SugoiTestResponse> {
+    const base = normalizeAndValidateBackendUrl(backendUrl);
+    const res = await this.fetchWithError(`${base}/sugoi/test`, {
+      method: "POST",
+      headers: this.authHeaders(token),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    return (await res.json()) as SugoiTestResponse;
+  }
+
+  async startSugoiService(backendUrl: string, token: string): Promise<SugoiStartResponse> {
+    const base = normalizeAndValidateBackendUrl(backendUrl);
+    const res = await this.fetchWithError(`${base}/sugoi/start`, {
+      method: "POST",
+      headers: this.authHeaders(token),
+      cache: "no-store",
+      signal: AbortSignal.timeout(35_000),
+    });
+    return (await res.json()) as SugoiStartResponse;
   }
 
   async pairExtension(backendUrl: string, token: string): Promise<PairResponse> {
@@ -250,7 +313,8 @@ export class BackendApiClient {
   async getJobResult(
     backendUrl: string,
     token: string,
-    jobId: string
+    jobId: string,
+    expectedModelFingerprint?: string
   ): Promise<Uint8Array> {
     const base = normalizeAndValidateBackendUrl(backendUrl);
     const res = await this.fetchWithError(
@@ -263,6 +327,16 @@ export class BackendApiClient {
       },
       jobId
     );
+    const headerFp = res.headers.get("x-model-fingerprint");
+    if (expectedModelFingerprint && headerFp && headerFp !== expectedModelFingerprint) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new BackendApiError({
+        category: "CONFLICT",
+        message: "Backend job result model fingerprint mismatch",
+        retryable: false,
+        jobId,
+      });
+    }
     let bytes: Uint8Array;
     try {
       bytes = await readResponseBytesBounded(res, BACKEND_RESULT_MAX_BYTES);
@@ -311,12 +385,14 @@ export class BackendApiClient {
       mimeType: string;
       config: OCRMangaConfig;
       idempotencyKey: string;
+      modelFingerprint?: string;
     },
     callbacks: StreamEventCallbacks = {},
     signal?: AbortSignal
   ): Promise<{
     jobId: string | null;
     subscriberId: string | null;
+    modelFingerprint?: string | null;
     pngBytes: Uint8Array;
   }> {
     if (!isValidIdempotencyKey(params.idempotencyKey)) {
@@ -335,14 +411,19 @@ export class BackendApiClient {
     form.append("image", blob, `page.${ext}`);
     form.append("config", canonicalJsonStringify(params.config));
 
+    const headers: Record<string, string> = {
+      ...this.authHeaders(token),
+      "X-Idempotency-Key": params.idempotencyKey,
+    };
+    if (params.modelFingerprint) {
+      headers["X-Model-Fingerprint"] = params.modelFingerprint;
+    }
+
     const res = await this.fetchWithError(
       `${base}/translate/with-form/image/stream`,
       {
         method: "POST",
-        headers: {
-          ...this.authHeaders(token),
-          "X-Idempotency-Key": params.idempotencyKey,
-        },
+        headers,
         body: form,
         cache: "no-store",
         signal,
@@ -366,6 +447,7 @@ export class BackendApiClient {
   ): Promise<{
     jobId: string | null;
     subscriberId: string | null;
+    modelFingerprint?: string | null;
     pngBytes: Uint8Array;
   }> {
     const base = normalizeAndValidateBackendUrl(backendUrl);
@@ -424,12 +506,14 @@ export class BackendApiClient {
   ): Promise<{
     jobId: string | null;
     subscriberId: string | null;
+    modelFingerprint?: string | null;
     pngBytes: Uint8Array;
   }> {
     const jobId = res.headers.get("x-job-id");
     const subscriberId = res.headers.get("x-subscriber-id");
     const idempotencyKey = res.headers.get("x-idempotency-key");
-    await callbacks.onHeaders?.({ jobId, subscriberId, idempotencyKey });
+    const modelFingerprint = res.headers.get("x-model-fingerprint");
+    await callbacks.onHeaders?.({ jobId, subscriberId, idempotencyKey, modelFingerprint });
 
     const parser = new StreamFrameParser();
     const decoder = new TextDecoder();
@@ -485,6 +569,7 @@ export class BackendApiClient {
       return {
         jobId,
         subscriberId,
+        modelFingerprint,
         pngBytes: terminal.payload,
       };
     } catch (err) {

@@ -98,8 +98,56 @@
     </form>
   </section>
 
+  <section class="card" aria-labelledby="sugoi-section-title">
+    <h2 id="sugoi-section-title">3. External Sugoi Translation Service (M2.5)</h2>
+    <p class="hint">
+      Shared-service mode: OCRManga reuses your running Sugoi-Toolkit (14366) or optional YOJET (14467) server alongside MTL games and never stops external processes.
+    </p>
+    <div class="kv-grid" style="margin-bottom: 12px;">
+      <span class="kv-label">Service Status</span>
+      <span id="opt-sugoi-status" class="kv-val">-</span>
+      <span class="kv-label">Detected Model</span>
+      <span id="opt-sugoi-model" class="kv-val">-</span>
+      <span class="kv-label">Trusted Root &amp; Port</span>
+      <span id="opt-sugoi-trust" class="kv-val">-</span>
+      <span class="kv-label">Firewall / Bind Policy</span>
+      <span id="opt-sugoi-firewall" class="kv-val">-</span>
+      <span class="kv-label">Config Precedence</span>
+      <span id="opt-sugoi-sources" class="kv-val">-</span>
+    </div>
+
+    <form id="opt-sugoi-form" novalidate>
+      <div class="field">
+        <label for="sugoi-provider">Provider</label>
+        <select id="sugoi-provider" name="provider">
+          <option value="sugoi_toolkit">Sugoi-Toolkit (Primary — 127.0.0.1:14366)</option>
+          <option value="yojet">YOJET (Optional — 127.0.0.1:14467)</option>
+          <option value="local">Local CT2 (Temporary Rollback)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="sugoi-location">Installation Directory</label>
+        <input id="sugoi-location" name="location" type="text" placeholder="C:\Tool\Sugoi-Toolkit" autocorrect="off" autocapitalize="none" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="sugoi-endpoint">Endpoint URL</label>
+        <input id="sugoi-endpoint" name="endpoint" type="url" placeholder="http://127.0.0.1:14366" autocorrect="off" autocapitalize="none" spellcheck="false">
+      </div>
+      <div class="field-inline">
+        <input id="sugoi-allow-wildcard" name="allow_unverified_wildcard_start" type="checkbox">
+        <label for="sugoi-allow-wildcard">Explicit owner approval: allow managed Start Sugoi when 0.0.0.0 firewall verification fails (manual startup recommended otherwise)</label>
+      </div>
+      <div class="actions">
+        <button id="opt-sugoi-save-btn" type="submit" class="primary">Save Sugoi Settings</button>
+        <button id="opt-sugoi-test-btn" type="button">Test Connection</button>
+        <button id="opt-sugoi-start-btn" type="button">Start Sugoi</button>
+        <button id="opt-sugoi-reset-btn" type="button">Reset Defaults</button>
+      </div>
+    </form>
+  </section>
+
   <section class="card" aria-labelledby="perms-section-title">
-    <h2 id="perms-section-title">3. Granted Site / CDN Host Permissions</h2>
+    <h2 id="perms-section-title">4. Granted Site / CDN Host Permissions</h2>
     <p class="hint">
       No all-URLs access is granted by default. Add only explicit manga reader or image CDN origins.
     </p>
@@ -116,7 +164,7 @@
   </section>
 
   <section class="card" aria-labelledby="cache-ledger-title">
-    <h2 id="cache-ledger-title">4. IndexedDB Cache &amp; Session Job Ledger</h2>
+    <h2 id="cache-ledger-title">5. IndexedDB Cache &amp; Session Job Ledger</h2>
     <div id="opt-cache-summary" class="kv-val" style="margin-bottom: 8px;">-</div>
     <div class="actions" style="margin-bottom: 10px;">
       <button id="opt-reconcile-btn" type="button">Reconcile Pending Jobs</button>

@@ -1,7 +1,9 @@
 import {
   CANONICAL_OFFLINE_SUGOI_CONFIG,
   MAX_UPLOAD_BYTES,
+  SUGOI_PROVIDER_PRESETS,
   normalizeAndValidateBackendUrl,
+  normalizeAndValidateSugoiEndpoint,
   validateOfflineSugoiConfig,
 } from "@shared/defaults";
 import { PORT_NAME } from "@shared/protocol";
@@ -211,6 +213,83 @@ async function handleTrustedRequest(
       config: structuredClone(CANONICAL_OFFLINE_SUGOI_CONFIG),
     });
     return handleTrustedRequest({ type: "get_status" });
+  }
+
+  if (req.type === "save_sugoi_config") {
+    const current = await loadSettings();
+    const token = await loadApiToken();
+    if (!token) {
+      return { ok: false, error: "Backend API token is required before saving Sugoi provider settings." };
+    }
+    const payload = { ...req.payload };
+    if (payload.provider !== "local" && !payload.reset_defaults) {
+      payload.endpoint = normalizeAndValidateSugoiEndpoint(payload.endpoint);
+    }
+    try {
+      await apiClient.saveSugoiConfig(current.backendUrl, token, payload);
+      return handleTrustedRequest({ type: "get_status" });
+    } catch (err) {
+      const msg = err instanceof BackendApiError ? err.structured.message : err instanceof Error ? err.message : String(err);
+      const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
+      return { ...st, ok: false, error: msg };
+    }
+  }
+
+  if (req.type === "reset_sugoi_config") {
+    const current = await loadSettings();
+    const token = await loadApiToken();
+    if (!token) {
+      return { ok: false, error: "Backend API token is required before resetting Sugoi provider settings." };
+    }
+    const preset = SUGOI_PROVIDER_PRESETS.sugoi_toolkit;
+    try {
+      await apiClient.saveSugoiConfig(current.backendUrl, token, {
+        provider: "sugoi_toolkit",
+        location: preset.location,
+        endpoint: preset.endpoint,
+        allow_unverified_wildcard_start: false,
+        reset_defaults: true,
+      });
+      return handleTrustedRequest({ type: "get_status" });
+    } catch (err) {
+      const msg = err instanceof BackendApiError ? err.structured.message : err instanceof Error ? err.message : String(err);
+      const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
+      return { ...st, ok: false, error: msg };
+    }
+  }
+
+  if (req.type === "test_sugoi_connection") {
+    const current = await loadSettings();
+    const token = await loadApiToken();
+    if (!token) {
+      return { ok: false, error: "Backend API token is required to test Sugoi connection." };
+    }
+    try {
+      const testRes = await apiClient.testSugoiConnection(current.backendUrl, token);
+      const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
+      return { ...st, sugoiTestResult: testRes };
+    } catch (err) {
+      const msg = err instanceof BackendApiError ? err.structured.message : err instanceof Error ? err.message : String(err);
+      const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
+      return { ...st, ok: false, error: msg };
+    }
+  }
+
+  if (req.type === "start_sugoi_service") {
+    const current = await loadSettings();
+    const token = await loadApiToken();
+    if (!token) {
+      return { ok: false, error: "Backend API token is required to start external Sugoi service." };
+    }
+    try {
+      const startRes = await apiClient.startSugoiService(current.backendUrl, token);
+      const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
+      return { ...st, sugoiStartResult: startRes };
+    } catch (err) {
+      const msg = err instanceof BackendApiError ? err.structured.message : err instanceof Error ? err.message : String(err);
+      const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
+      return { ...st, ok: false, error: msg };
+    }
   }
 
   if (req.type === "reconcile_now") {

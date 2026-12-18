@@ -2,9 +2,31 @@ import type {
   ExtensionSettings,
   InstalledModelsInventory,
   OCRMangaConfig,
+  SugoiProviderId,
 } from "./types";
 
 export const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
+
+export const SUGOI_PROVIDER_PRESETS: Record<
+  SugoiProviderId,
+  { label: string; location: string; endpoint: string }
+> = {
+  sugoi_toolkit: {
+    label: "Sugoi-Toolkit (Primary — 127.0.0.1:14366)",
+    location: "C:\\Tool\\Sugoi-Toolkit",
+    endpoint: "http://127.0.0.1:14366",
+  },
+  yojet: {
+    label: "YOJET (Optional — 127.0.0.1:14467)",
+    location: "C:\\Tool\\YOJET",
+    endpoint: "http://127.0.0.1:14467",
+  },
+  local: {
+    label: "Local CT2 (Temporary Rollback)",
+    location: "",
+    endpoint: "",
+  },
+};
 
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 export const MAX_IMAGE_PIXELS = 40_000_000;
@@ -227,4 +249,31 @@ export function normalizeAndValidateBackendUrl(rawUrl: string): string {
     throw new Error("Backend URL port must be 8000 (manifest host_permissions boundary)");
   }
   return `${parsed.protocol}//${host}:${port}`;
+}
+
+export function normalizeAndValidateSugoiEndpoint(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("Invalid external Sugoi endpoint URL format");
+  }
+  if (parsed.protocol !== "http:") {
+    throw new Error("External Sugoi endpoint must use http:// on loopback");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]") {
+    throw new Error("External Sugoi endpoint hostname must be loopback (127.0.0.1, localhost, or [::1])");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("External Sugoi endpoint must not include embedded credentials");
+  }
+  if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+    throw new Error("External Sugoi endpoint must not include a path, query, or fragment");
+  }
+  const portNum = Number.parseInt(parsed.port, 10);
+  if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
+    throw new Error("External Sugoi endpoint port must be between 1024 and 65535");
+  }
+  return `${parsed.protocol}//${host}:${portNum}`;
 }

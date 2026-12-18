@@ -11,6 +11,14 @@ const offlineStateEl = document.getElementById("offline-state") as HTMLSpanEleme
 const activeJobsEl = document.getElementById("active-jobs") as HTMLSpanElement;
 const cacheSummaryEl = document.getElementById("cache-summary") as HTMLSpanElement;
 
+const sugoiProviderEl = document.getElementById("sugoi-provider-val") as HTMLSpanElement;
+const sugoiEndpointEl = document.getElementById("sugoi-endpoint-val") as HTMLSpanElement;
+const sugoiReadyEl = document.getElementById("sugoi-ready-val") as HTMLSpanElement;
+const sugoiModelEl = document.getElementById("sugoi-model-val") as HTMLSpanElement;
+const sugoiFirewallEl = document.getElementById("sugoi-firewall-val") as HTMLSpanElement;
+const sugoiTestBtn = document.getElementById("sugoi-test-btn") as HTMLButtonElement;
+const sugoiStartBtn = document.getElementById("sugoi-start-btn") as HTMLButtonElement;
+
 const pairForm = document.getElementById("pair-form") as HTMLFormElement;
 const backendUrlInput = document.getElementById("backend-url") as HTMLInputElement;
 const apiTokenInput = document.getElementById("api-token") as HTMLInputElement;
@@ -79,6 +87,37 @@ function renderStatus(res: TrustedStatusResponse): void {
   activeJobsEl.textContent = String(res.activeLedgerCount);
   if (res.cacheStats) {
     cacheSummaryEl.textContent = `${res.cacheStats.entryCount} items (${formatMb(res.cacheStats.totalBytes)} / ${formatMb(res.cacheStats.maxBytes)})`;
+  }
+
+  const sugoi = res.healthDetails?.sugoi;
+  if (sugoi) {
+    sugoiProviderEl.textContent = sugoi.provider;
+    sugoiEndpointEl.textContent = sugoi.endpoint || "in-process";
+    sugoiReadyEl.textContent = sugoi.verified
+      ? "Verified & Ready"
+      : sugoi.starting
+        ? "Starting..."
+        : sugoi.reachable
+          ? "Reachable (Unverified)"
+          : "Offline";
+    sugoiModelEl.textContent = sugoi.model_info?.name
+      ? `${sugoi.model_info.name} (${sugoi.model_info.device ?? "?"})`
+      : "-";
+    sugoiFirewallEl.textContent = sugoi.binds_wildcard
+      ? sugoi.firewall_verified
+        ? "Verified"
+        : "Unverified (0.0.0.0)"
+      : "Loopback";
+    sugoiTestBtn.disabled = !res.hasToken;
+    sugoiStartBtn.disabled = !res.hasToken || !sugoi.can_start;
+  } else {
+    sugoiProviderEl.textContent = "-";
+    sugoiEndpointEl.textContent = "-";
+    sugoiReadyEl.textContent = "-";
+    sugoiModelEl.textContent = "-";
+    sugoiFirewallEl.textContent = "-";
+    sugoiTestBtn.disabled = true;
+    sugoiStartBtn.disabled = true;
   }
 }
 
@@ -230,6 +269,45 @@ reconcileBtn.addEventListener("click", async () => {
 
 openOptionsBtn.addEventListener("click", () => {
   void chrome.runtime.openOptionsPage();
+});
+
+sugoiTestBtn.addEventListener("click", async () => {
+  sugoiTestBtn.disabled = true;
+  setBanner("warn", "Testing Sugoi connection...");
+  try {
+    const res = await sendTrusted<TrustedStatusResponse>({ type: "test_sugoi_connection" });
+    renderStatus(res);
+    if (res.sugoiTestResult?.ok) {
+      setBanner("ok", `Sugoi ready (${res.sugoiTestResult.latency_ms} ms)`);
+    } else {
+      setBanner("error", res.error || res.sugoiTestResult?.status?.error || "Sugoi test failed.");
+    }
+  } finally {
+    sugoiTestBtn.disabled = false;
+  }
+});
+
+sugoiStartBtn.addEventListener("click", async () => {
+  sugoiStartBtn.disabled = true;
+  setBanner("warn", "Starting external Sugoi service...");
+  try {
+    const res = await sendTrusted<TrustedStatusResponse>({ type: "start_sugoi_service" });
+    renderStatus(res);
+    if (res.sugoiStartResult?.ok) {
+      setBanner(
+        "ok",
+        res.sugoiStartResult.already_running
+          ? "Reused running external Sugoi server."
+          : "External Sugoi server started and verified."
+      );
+    } else if (res.sugoiStartResult?.starting) {
+      setBanner("warn", "Sugoi process launched (loading CUDA model)...");
+    } else {
+      setBanner("error", res.error || "Start Sugoi blocked or failed.");
+    }
+  } finally {
+    sugoiStartBtn.disabled = false;
+  }
 });
 
 void refreshAll();

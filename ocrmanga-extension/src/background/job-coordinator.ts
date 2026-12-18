@@ -331,6 +331,18 @@ export class JobCoordinator {
     // A backend restart can change the installed models between two cache reads.
     const details = await this.apiClient.getHealthDetails(settings.backendUrl, token);
     const modelFingerprint = details.model_fingerprint;
+    if (settings.config.translator.translator === "sugoi" && details.sugoi) {
+      if (details.sugoi.verified !== true || details.sugoi.cache_identity_verified !== true) {
+        failImmediately({
+          category: "SERVER_FAILURE",
+          retryable: false,
+          message:
+            details.sugoi.error ||
+            `External Sugoi provider (${details.sugoi.provider}) is offline or unverified`,
+        });
+        return;
+      }
+    }
     const check = validateOfflineSugoiConfig(settings.config, details.installed_models);
     if (!check.valid || typeof modelFingerprint !== "string" || !modelFingerprint.trim()) {
       failImmediately({ category: "INVALID_INPUT", retryable: false,
@@ -479,7 +491,8 @@ export class JobCoordinator {
         acquired.bytes,
         acquired.mimeType,
         settings,
-        token
+        token,
+        modelFingerprint
       ).finally(() => {
         this.inFlightJobs.delete(idempotencyKey);
       });
@@ -571,7 +584,8 @@ export class JobCoordinator {
     imageBytes: Uint8Array,
     mimeType: string,
     settings: ExtensionSettings,
-    token: string
+    token: string,
+    modelFingerprint?: string
   ): Promise<void> {
     let attempt = 0;
 
@@ -600,12 +614,19 @@ export class JobCoordinator {
             mimeType,
             config: settings.config,
             idempotencyKey,
+            modelFingerprint,
           },
           this.buildStreamCallbacks(idempotencyKey),
           ac.signal
         );
 
-        await this.handleCompletedPng(idempotencyKey, streamRes.jobId, streamRes.pngBytes);
+        await this.handleCompletedPng(
+          idempotencyKey,
+          streamRes.jobId,
+          streamRes.pngBytes,
+          false,
+          streamRes.modelFingerprint
+        );
         return;
       } catch (err) {
         this.abortControllers.delete(idempotencyKey);
@@ -617,6 +638,13 @@ export class JobCoordinator {
           if (ac.signal.aborted || entry?.state === "cancelled") {
             return;
           }
+        }
+
+        // Refresh /health/details at most once on model_fingerprint_mismatch 409; never loop
+        if (structured.statusCode === 409 && structured.message.includes("model_fingerprint_mismatch")) {
+          await this.apiClient.getHealthDetails(settings.backendUrl, token).catch(() => undefined);
+          await this.finalizeJobFailure(idempotencyKey, structured);
+          return;
         }
 
         // Never retry 401/403/400/413/422/409/410/CANCELLED/RESULT_OVER_CAP
@@ -748,9 +776,16 @@ export class JobCoordinator {
           const pngBytes = await this.apiClient.getJobResult(
             backendUrl,
             token,
-            status.job_id
+            status.job_id,
+            status.model_fingerprint ?? undefined
           );
-          await this.handleCompletedPng(idempotencyKey, status.job_id, pngBytes);
+          await this.handleCompletedPng(
+            idempotencyKey,
+            status.job_id,
+            pngBytes,
+            false,
+            status.model_fingerprint
+          );
         } catch (err) {
           await this.finalizeJobFailure(idempotencyKey, toStructuredError(err));
         }
@@ -794,7 +829,13 @@ export class JobCoordinator {
         this.buildStreamCallbacks(idempotencyKey),
         ac.signal
       );
-      await this.handleCompletedPng(idempotencyKey, res.jobId ?? status.job_id, res.pngBytes);
+      await this.handleCompletedPng(
+        idempotencyKey,
+        res.jobId ?? status.job_id,
+        res.pngBytes,
+        false,
+        res.modelFingerprint ?? status.model_fingerprint
+      );
     } catch (err) {
       await this.finalizeJobFailure(idempotencyKey, toStructuredError(err));
     } finally {
@@ -854,7 +895,8 @@ export class JobCoordinator {
     idempotencyKey: string,
     jobId: string | null,
     pngBytes: Uint8Array,
-    alreadyCached = false
+    alreadyCached = false,
+    observedModelFingerprint?: string | null
   ): Promise<void> {
     // Reconcile backend 32 MB cap vs R2 25 MB Port cap explicitly: never truncate.
     if (pngBytes.byteLength > PORT_RESULT_MAX_BYTES) {
@@ -872,9 +914,14 @@ export class JobCoordinator {
     if (!alreadyCached) {
       const current = (await loadJobLedger())[idempotencyKey];
       if (!current) return;
-      await this.cacheDb.put(idempotencyKey, pngBytes, {
-        modelFingerprint: current.modelFingerprint, configHash: current.configHash,
-      }).catch(() => false);
+      const fpMatches =
+        Boolean(current.modelFingerprint) &&
+        (observedModelFingerprint == null || observedModelFingerprint === current.modelFingerprint);
+      if (fpMatches) {
+        await this.cacheDb.put(idempotencyKey, pngBytes, {
+          modelFingerprint: current.modelFingerprint, configHash: current.configHash,
+        }).catch(() => false);
+      }
     }
     const entry = await mutateJobLedger((ledger) => {
       const rec = ledger[idempotencyKey];

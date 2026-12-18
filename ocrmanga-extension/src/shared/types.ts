@@ -105,6 +105,79 @@ export interface WorkerHealthSnapshot {
   [key: string]: unknown;
 }
 
+export type SugoiProviderId = "sugoi_toolkit" | "yojet" | "local";
+
+export interface SugoiModelInfo {
+  name?: string;
+  engine?: string;
+  version?: string;
+  device?: string;
+  beam_size?: number | null;
+  repetition_penalty?: number | null;
+  disable_unk?: boolean | null;
+  lang_pair?: string;
+  lang_from?: string;
+  lang_to?: string;
+  use_gpu?: boolean;
+  [key: string]: unknown;
+}
+
+export interface SugoiServiceStatus {
+  provider: SugoiProviderId;
+  endpoint: string;
+  location: string;
+  location_valid: boolean;
+  location_error: string | null;
+  field_sources: Record<string, string>;
+  locked_fields: string[];
+  binds_wildcard: boolean;
+  firewall_verified: boolean;
+  firewall_reason: string;
+  firewall_blocking_rules: string[];
+  wildcard_start_approved: boolean;
+  reachable: boolean;
+  ready: boolean;
+  verified: boolean;
+  ownership_verified: boolean;
+  listener_pid?: number | null;
+  starting: boolean;
+  status_code: number;
+  service_generation_id: string | null;
+  cache_identity: string | null;
+  cache_identity_verified: boolean;
+  config_port_mismatch: boolean;
+  can_start: boolean;
+  ownership: "shared_external" | "local_rollback";
+  model_info: SugoiModelInfo;
+  error: string | null;
+}
+
+export interface SugoiConfigUpdatePayload {
+  provider: SugoiProviderId;
+  location: string;
+  endpoint: string;
+  allow_unverified_wildcard_start?: boolean;
+  reset_defaults?: boolean;
+}
+
+export interface SugoiTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  sample_input: string | null;
+  sample_translation: string | null;
+  model_fingerprint?: string;
+  status: SugoiServiceStatus;
+}
+
+export interface SugoiStartResponse {
+  ok: boolean;
+  already_running: boolean;
+  started: boolean;
+  starting: boolean;
+  model_fingerprint?: string;
+  status: SugoiServiceStatus;
+}
+
 export interface BackendHealthDetails {
   status: "ok" | "degraded";
   auth_required: boolean;
@@ -121,6 +194,7 @@ export interface BackendHealthDetails {
   installed_models: InstalledModelsInventory;
   model_fingerprint: string;
   paired_extension_count: number;
+  sugoi?: SugoiServiceStatus;
 }
 
 export interface PairResponse {
@@ -149,6 +223,7 @@ export interface JobStatusResponse {
   result_size_bytes: number;
   subscriber_count: number;
   cancel_requested: boolean;
+  model_fingerprint?: string | null;
 }
 
 export interface CancelJobResponse {
@@ -317,6 +392,10 @@ export type TrustedRuntimeRequest =
   | { type: "unpair_backend" }
   | { type: "save_config"; config: OCRMangaConfig }
   | { type: "reset_config" }
+  | { type: "save_sugoi_config"; payload: SugoiConfigUpdatePayload }
+  | { type: "reset_sugoi_config" }
+  | { type: "test_sugoi_connection" }
+  | { type: "start_sugoi_service" }
   | { type: "reconcile_now" }
   | { type: "get_cache_stats" }
   | { type: "clear_cache" };
@@ -332,4 +411,6 @@ export interface TrustedStatusResponse {
   activeLedgerCount: number;
   ledgerEntries: JobLedgerEntry[];
   cacheStats?: { entryCount: number; totalBytes: number; maxBytes: number };
+  sugoiTestResult?: SugoiTestResponse;
+  sugoiStartResult?: SugoiStartResponse;
 }
