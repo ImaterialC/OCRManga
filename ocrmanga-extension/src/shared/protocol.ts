@@ -56,7 +56,9 @@ export class PortTransferError extends Error {
  * frames after a terminal frame, missing terminal frames, and trailing bytes.
  */
 export class StreamFrameParser {
-  private buffer = new Uint8Array(0);
+  private readonly header = new Uint8Array(5);
+  private payload: Uint8Array | null = null;
+  private filled = 0;
   private offset = 0;
   private terminalStatus: 0 | 2 | null = null;
   private terminalPayload: Uint8Array | null = null;
@@ -70,72 +72,43 @@ export class StreamFrameParser {
       return;
     }
 
-    const unread = this.buffer.byteLength - this.offset;
-    const next = new Uint8Array(unread + chunk.byteLength);
-    if (unread > 0) {
-      next.set(this.buffer.subarray(this.offset), 0);
-    }
-    next.set(chunk, unread);
-    this.buffer = next;
-    this.offset = 0;
-
-    while (this.buffer.byteLength - this.offset >= 5) {
-      const view = new DataView(
-        this.buffer.buffer,
-        this.buffer.byteOffset + this.offset,
-        5
-      );
-      const status = view.getUint8(0);
-      const expectedLength = view.getUint32(1, false);
-
-      if (!(status in PUBLIC_FRAME_MAX_BYTES)) {
-        throw new StreamProtocolError(`Unknown stream frame status code: ${status}`);
+    let i = 0;
+    while (i < chunk.length) {
+      if (this.offset < 5) {
+        const n = Math.min(5 - this.offset, chunk.length - i);
+        this.header.set(chunk.subarray(i, i + n), this.offset);
+        this.offset += n;
+        i += n;
+        if (this.offset < 5) break;
+        if (this.terminalStatus !== null) throw new StreamProtocolError("Frame after terminal");
+        const status = this.header[0];
+        const length = new DataView(this.header.buffer).getUint32(1, false);
+        if (!(status in PUBLIC_FRAME_MAX_BYTES) || length > PUBLIC_FRAME_MAX_BYTES[status]) {
+          throw new StreamProtocolError("Unknown status or frame exceeds cap");
+        }
+        this.payload = new Uint8Array(length);
       }
-
-      const cap = PUBLIC_FRAME_MAX_BYTES[status];
-      if (expectedLength > cap) {
-        throw new StreamProtocolError(
-          `Stream frame status ${status} length ${expectedLength} exceeds cap ${cap}`
-        );
-      }
-
-      if (this.terminalStatus !== null) {
-        throw new StreamProtocolError("Unexpected frame received after terminal frame");
-      }
-
-      const available = this.buffer.byteLength - this.offset;
-      if (available < 5 + expectedLength) {
-        break;
-      }
-
-      const payloadStart = this.offset + 5;
-      const payload = this.buffer.slice(payloadStart, payloadStart + expectedLength);
-      this.offset = payloadStart + expectedLength;
-
-      const typedStatus = status as StreamFrameStatus;
-      if (typedStatus === 0 || typedStatus === 2) {
-        this.terminalStatus = typedStatus;
+      const payload = this.payload!;
+      const n = Math.min(payload.length - this.filled, chunk.length - i);
+      payload.set(chunk.subarray(i, i + n), this.filled);
+      this.filled += n;
+      i += n;
+      if (this.filled !== payload.length) break;
+      const status = this.header[0] as StreamFrameStatus;
+      this.offset = this.filled = 0;
+      this.payload = null;
+      if (status === 0 || status === 2) {
+        this.terminalStatus = status;
         this.terminalPayload = payload;
       }
-
-      onFrame?.({ status: typedStatus, payload });
-    }
-
-    if (this.offset === this.buffer.byteLength) {
-      this.buffer = new Uint8Array(0);
-      this.offset = 0;
-    } else if (this.offset > 64 * 1024) {
-      this.buffer = this.buffer.slice(this.offset);
-      this.offset = 0;
+      onFrame?.({ status, payload });
     }
   }
 
   finish(): { status: 0 | 2; payload: Uint8Array } {
     this.finished = true;
-    const trailing = this.buffer.byteLength - this.offset;
-    this.buffer = new Uint8Array(0);
-    this.offset = 0;
-
+    const trailing = this.offset + this.filled;
+    this.payload = null;
     if (this.terminalStatus === null || this.terminalPayload === null) {
       throw new StreamProtocolError("Stream ended without a terminal frame (status 0 or 2)");
     }
@@ -193,11 +166,7 @@ export async function defaultBrowserBitmapValidator(
   bytes: Uint8Array
 ): Promise<{ width: number; height: number }> {
   if (typeof createImageBitmap !== "function") {
-    const dims = parsePngDimensions(bytes);
-    if (!dims) {
-      throw new StreamProtocolError("PNG header validation failed");
-    }
-    return dims;
+    throw new StreamProtocolError("Image decoder unavailable");
   }
   const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
   const bitmap = await createImageBitmap(blob);
@@ -389,6 +358,8 @@ export class ChunkedPortReceiver {
         throw new PortTransferError("STALE_EPOCH", "Ignoring stale epoch transfer start");
       }
       if (
+        !Number.isSafeInteger(msg.totalBytes) || !Number.isSafeInteger(msg.totalChunks) ||
+        msg.totalChunks > msg.totalBytes || msg.totalChunks * PORT_CHUNK_BYTES < msg.totalBytes ||
         msg.totalBytes <= 0 ||
         msg.totalBytes > PORT_RESULT_MAX_BYTES ||
         msg.totalChunks <= 0 ||
@@ -433,6 +404,11 @@ export class ChunkedPortReceiver {
 
       let decoded: Uint8Array;
       try {
+        if (!Number.isSafeInteger(msg.chunkBytes) || msg.chunkBytes < 1 ||
+            msg.chunkBytes > PORT_CHUNK_BYTES ||
+            msg.dataBase64.length !== 4 * Math.ceil(msg.chunkBytes / 3)) {
+          throw new Error("Invalid chunk length");
+        }
         decoded = base64ToUint8(msg.dataBase64);
       } catch {
         this.transfers.delete(msg.transferId);

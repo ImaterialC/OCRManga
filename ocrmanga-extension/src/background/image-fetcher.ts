@@ -168,7 +168,7 @@ export function inspectImageHeader(
   return null;
 }
 
-async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
+export async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
   const clHeader = response.headers.get("content-length");
   if (clHeader !== null) {
     const announced = Number(clHeader);
@@ -327,6 +327,10 @@ export async function validateAcquiredImageBytes(
         retryable: false,
       });
     }
+  } else {
+    throw new ImageAcquisitionError({
+      category: "INVALID_INPUT", message: "Image decoder unavailable", retryable: false,
+    });
   }
 
   return header;

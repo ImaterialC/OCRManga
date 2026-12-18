@@ -1,7 +1,7 @@
 import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { ResultCacheDB } from "@background/cache-db";
-import { makeMinimalPng } from "./protocol-and-port.test";
+import { makeMinimalPng } from "./fixture";
 
 describe("IndexedDB bounded LRU result cache", () => {
   it("evicts least-recently-used entries when totalBytes exceeds maxBytes", async () => {

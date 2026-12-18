@@ -75,16 +75,16 @@ export class ContentPortClient {
     }
     const port = this.connectFn({ name: PORT_NAME });
     this.port = port;
-    this.reconnectDelayMs = 250;
 
     port.onMessage.addListener((rawMsg: unknown) => {
+      if (this.port !== port || this.disposed) return;
+      this.reconnectDelayMs = 250;
       this.handleServerMessage(rawMsg as PortServerMessage);
     });
 
     port.onDisconnect.addListener(() => {
-      if (this.port === port) {
-        this.port = null;
-      }
+      if (this.port !== port) return;
+      this.port = null;
       this.receiver.abortAll();
       if (!this.disposed && this.pending.size > 0) {
         this.scheduleReconnect();
@@ -117,7 +117,12 @@ export class ContentPortClient {
       sourceUrl: params.sourceUrl,
       imageBase64: params.imageBase64,
     };
-    this.connect().postMessage(msg);
+    try {
+      this.connect().postMessage(msg);
+    } catch (error) {
+      this.pending.delete(requestId);
+      throw error;
+    }
     return requestId;
   }
 
@@ -134,8 +139,11 @@ export class ContentPortClient {
         epoch: req.epoch,
       } satisfies PortClientMessage);
     } catch {
-      // Ignore post failure on disconnected port
+      // Local cancellation is final even if the worker has gone away.
     }
+    req.callbacks.onError?.({
+      category: "CANCELLED", message: "Translation request cancelled", retryable: false,
+    });
   }
 
   reconcilePending(): void {
@@ -150,12 +158,12 @@ export class ContentPortClient {
 
     const port = this.connect();
     for (const [pageId, requestIds] of byPage.entries()) {
-      port.postMessage({
-        type: "reconcile_page",
-        pageId,
-        epoch: this.currentEpoch,
-        requestIds,
-      } satisfies PortClientMessage);
+      for (let offset = 0; offset < requestIds.length; offset += 256) {
+        port.postMessage({
+          type: "reconcile_page", pageId, epoch: this.currentEpoch,
+          requestIds: requestIds.slice(offset, offset + 256),
+        } satisfies PortClientMessage);
+      }
     }
   }
 

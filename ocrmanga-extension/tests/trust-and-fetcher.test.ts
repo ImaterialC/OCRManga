@@ -10,7 +10,7 @@ import {
 } from "@background/trust-validator";
 import { ensureTrustedStorageAccessLevel, loadApiToken, saveApiToken } from "@shared/storage";
 import { PORT_NAME } from "@shared/protocol";
-import { makeMinimalPng } from "./protocol-and-port.test";
+import { makeMinimalPng } from "./fixture";
 
 describe("Trust boundary, SSRF/redirect fail-closed, and trusted storage", () => {
   it("blocks private, loopback, metadata, credentialed, and non-HTTP(S) image URLs", () => {
@@ -119,7 +119,7 @@ describe("Trust boundary, SSRF/redirect fail-closed, and trusted storage", () =>
         })
       )
       .mockResolvedValueOnce(
-        new Response(png, {
+        new Response(png.slice().buffer, {
           status: 200,
           headers: { "Content-Type": "image/png" },
         })

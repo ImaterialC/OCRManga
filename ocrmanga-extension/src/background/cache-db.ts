@@ -146,26 +146,31 @@ export class ResultCacheDB {
         const store = tx.objectStore(STORE_NAME);
         const index = store.index(LRU_INDEX);
 
-        const allReq = index.getAll();
-        allReq.onsuccess = () => {
-          const entries = (allReq.result as CachedResultRecord[]).filter(
-            (e) => e && typeof e.byteLength === "number" && e.key !== key
-          );
-          let totalBytes = entries.reduce((sum, e) => sum + e.byteLength, 0);
-
-          // Evict oldest LRU entries until new entry fits within maxBytes
-          for (const candidate of entries) {
-            if (totalBytes + newRecord.byteLength <= this.maxBytes) {
-              break;
+        const scan = index.openCursor();
+        const entries: Array<{ key: string; size: number }> = [];
+        let total = 0;
+        scan.onsuccess = () => {
+          const cursor = scan.result;
+          if (cursor) {
+            const row = cursor.value as CachedResultRecord;
+            if (row.key !== key) {
+              if (!(row.bytes instanceof ArrayBuffer) || row.byteLength !== row.bytes.byteLength) {
+                cursor.delete();
+              } else {
+                entries.push({ key: row.key, size: row.byteLength });
+                total += row.byteLength;
+              }
             }
-            store.delete(candidate.key);
-            totalBytes -= candidate.byteLength;
+            cursor.continue();
+            return;
           }
-
+          for (const candidate of entries) {
+            if (total + newRecord.byteLength <= this.maxBytes) break;
+            store.delete(candidate.key);
+            total -= candidate.size;
+          }
           store.put(newRecord);
         };
-        allReq.onerror = () => reject(allReq.error ?? new Error("IndexedDB LRU scan failed"));
-
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error("IndexedDB write transaction failed"));
         tx.onabort = () => reject(tx.error ?? new Error("IndexedDB write transaction aborted"));
@@ -192,20 +197,19 @@ export class ResultCacheDB {
     const db = await this.openDb();
     return new Promise<CacheStats>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly");
-      const req = tx.objectStore(STORE_NAME).getAll();
+      const req = tx.objectStore(STORE_NAME).openCursor();
+      let entryCount = 0;
+      let totalBytes = 0;
       req.onsuccess = () => {
-        const rows = req.result as CachedResultRecord[];
-        let totalBytes = 0;
-        for (const row of rows) {
-          if (typeof row?.byteLength === "number") {
-            totalBytes += row.byteLength;
-          }
+        const cursor = req.result;
+        if (!cursor) {
+          resolve({ entryCount, totalBytes, maxBytes: this.maxBytes });
+          return;
         }
-        resolve({
-          entryCount: rows.length,
-          totalBytes,
-          maxBytes: this.maxBytes,
-        });
+        const row = cursor.value as CachedResultRecord;
+        entryCount++;
+        if (row.bytes instanceof ArrayBuffer) totalBytes += row.bytes.byteLength;
+        cursor.continue();
       };
       req.onerror = () => reject(req.error ?? new Error("IndexedDB stats read failed"));
     });

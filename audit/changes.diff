@@ -1,0 +1,1411 @@
+--- a/ocrmanga-extension/src/background/api-client.ts
++++ b/ocrmanga-extension/src/background/api-client.ts
+@@ -3,6 +3,7 @@
+   canonicalJsonStringify,
+   normalizeAndValidateBackendUrl,
+ } from "@shared/defaults";
++import { readResponseBytesBounded } from "./image-fetcher";
+ import { isValidIdempotencyKey } from "@shared/hash";
+ import {
+   type ImageDecodeValidator,
+@@ -146,7 +147,7 @@
+   private readonly decodeValidator?: ImageDecodeValidator;
+ 
+   constructor(deps: ApiClientDeps = {}) {
+-    this.fetchFn = deps.fetchFn ?? fetch;
++    this.fetchFn = deps.fetchFn ?? globalThis.fetch.bind(globalThis);
+     this.decodeValidator = deps.decodeValidator;
+   }
+ 
+@@ -217,7 +218,11 @@
+       },
+       jobId
+     );
+-    return (await res.json()) as JobStatusResponse;
++    const status = (await res.json()) as JobStatusResponse;
++    if (status?.job_id !== jobId) {
++      throw new BackendApiError({category: "CONFLICT", message: "Unexpected job ID", retryable: false});
++    }
++    return status;
+   }
+ 
+   async getJobByKey(
+@@ -258,16 +263,9 @@
+       },
+       jobId
+     );
+-    const bytes = new Uint8Array(await res.arrayBuffer());
+-    if (bytes.byteLength > BACKEND_RESULT_MAX_BYTES) {
+-      throw new BackendApiError({
+-        category: "MALFORMED_STREAM",
+-        message: `Backend result (${bytes.byteLength} bytes) exceeds 32 MB limit`,
+-        retryable: false,
+-        jobId,
+-      });
+-    }
++    let bytes: Uint8Array;
+     try {
++      bytes = await readResponseBytesBounded(res, BACKEND_RESULT_MAX_BYTES);
+       await validateTranslatedPng(bytes, this.decodeValidator);
+     } catch (err) {
+       throw new BackendApiError({
+@@ -351,6 +349,11 @@
+       }
+     );
+ 
++    const echo = res.headers.get("x-idempotency-key");
++    if (echo !== null && echo !== params.idempotencyKey) {
++      await res.body?.cancel().catch(() => undefined);
++      throw new BackendApiError({category:"CONFLICT",message:"Unexpected response key",retryable:false});
++    }
+     return this.consumeStreamResponse(res, callbacks);
+   }
+ 
+@@ -376,6 +379,10 @@
+       },
+       jobId
+     );
++    if (res.headers.get("x-job-id") !== jobId) {
++      await res.body?.cancel().catch(() => undefined);
++      throw new BackendApiError({category:"CONFLICT",message:"Unexpected stream job ID",retryable:false});
++    }
+     return this.consumeStreamResponse(res, callbacks);
+   }
+ 
+@@ -386,7 +393,7 @@
+   ): Promise<Response> {
+     let res: Response;
+     try {
+-      res = await this.fetchFn(url, init);
++      res = await this.fetchFn(url, { ...init, redirect: "error", credentials: "omit" });
+     } catch (err) {
+       if (err instanceof DOMException && err.name === "AbortError") {
+         throw new BackendApiError({
+@@ -451,6 +458,9 @@
+               parser.push(value, (f) => handleFrame(f.status, f.payload));
+             }
+           }
++        } catch (error) {
++          await reader.cancel().catch(() => undefined);
++          throw error;
+         } finally {
+           reader.releaseLock();
+         }
+--- a/ocrmanga-extension/src/background/cache-db.ts
++++ b/ocrmanga-extension/src/background/cache-db.ts
+@@ -146,26 +146,31 @@
+         const store = tx.objectStore(STORE_NAME);
+         const index = store.index(LRU_INDEX);
+ 
+-        const allReq = index.getAll();
+-        allReq.onsuccess = () => {
+-          const entries = (allReq.result as CachedResultRecord[]).filter(
+-            (e) => e && typeof e.byteLength === "number" && e.key !== key
+-          );
+-          let totalBytes = entries.reduce((sum, e) => sum + e.byteLength, 0);
+-
+-          // Evict oldest LRU entries until new entry fits within maxBytes
++        const scan = index.openCursor();
++        const entries: Array<{ key: string; size: number }> = [];
++        let total = 0;
++        scan.onsuccess = () => {
++          const cursor = scan.result;
++          if (cursor) {
++            const row = cursor.value as CachedResultRecord;
++            if (row.key !== key) {
++              if (!(row.bytes instanceof ArrayBuffer) || row.byteLength !== row.bytes.byteLength) {
++                cursor.delete();
++              } else {
++                entries.push({ key: row.key, size: row.byteLength });
++                total += row.byteLength;
++              }
++            }
++            cursor.continue();
++            return;
++          }
+           for (const candidate of entries) {
+-            if (totalBytes + newRecord.byteLength <= this.maxBytes) {
+-              break;
+-            }
++            if (total + newRecord.byteLength <= this.maxBytes) break;
+             store.delete(candidate.key);
+-            totalBytes -= candidate.byteLength;
++            total -= candidate.size;
+           }
+-
+           store.put(newRecord);
+         };
+-        allReq.onerror = () => reject(allReq.error ?? new Error("IndexedDB LRU scan failed"));
+-
+         tx.oncomplete = () => resolve();
+         tx.onerror = () => reject(tx.error ?? new Error("IndexedDB write transaction failed"));
+         tx.onabort = () => reject(tx.error ?? new Error("IndexedDB write transaction aborted"));
+@@ -192,20 +197,19 @@
+     const db = await this.openDb();
+     return new Promise<CacheStats>((resolve, reject) => {
+       const tx = db.transaction(STORE_NAME, "readonly");
+-      const req = tx.objectStore(STORE_NAME).getAll();
++      const req = tx.objectStore(STORE_NAME).openCursor();
++      let entryCount = 0;
++      let totalBytes = 0;
+       req.onsuccess = () => {
+-        const rows = req.result as CachedResultRecord[];
+-        let totalBytes = 0;
+-        for (const row of rows) {
+-          if (typeof row?.byteLength === "number") {
+-            totalBytes += row.byteLength;
+-          }
++        const cursor = req.result;
++        if (!cursor) {
++          resolve({ entryCount, totalBytes, maxBytes: this.maxBytes });
++          return;
+         }
+-        resolve({
+-          entryCount: rows.length,
+-          totalBytes,
+-          maxBytes: this.maxBytes,
+-        });
++        const row = cursor.value as CachedResultRecord;
++        entryCount++;
++        if (row.bytes instanceof ArrayBuffer) totalBytes += row.bytes.byteLength;
++        cursor.continue();
+       };
+       req.onerror = () => reject(req.error ?? new Error("IndexedDB stats read failed"));
+     });
+--- a/ocrmanga-extension/src/background/image-fetcher.ts
++++ b/ocrmanga-extension/src/background/image-fetcher.ts
+@@ -168,7 +168,7 @@
+   return null;
+ }
+ 
+-async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
++export async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
+   const clHeader = response.headers.get("content-length");
+   if (clHeader !== null) {
+     const announced = Number(clHeader);
+@@ -327,6 +327,10 @@
+         retryable: false,
+       });
+     }
++  } else {
++    throw new ImageAcquisitionError({
++      category: "INVALID_INPUT", message: "Image decoder unavailable", retryable: false,
++    });
+   }
+ 
+   return header;
+--- a/ocrmanga-extension/src/background/job-coordinator.ts
++++ b/ocrmanga-extension/src/background/job-coordinator.ts
+@@ -15,7 +15,6 @@
+   loadSettings,
+   markOtherWorkersReconciling,
+   mutateJobLedger,
+-  saveSettings,
+ } from "@shared/storage";
+ import type {
+   ExtensionSettings,
+@@ -55,7 +54,6 @@
+   decodeValidator?: ImageDecodeValidator;
+   loadTokenFn?: () => Promise<string | null>;
+   loadSettingsFn?: () => Promise<ExtensionSettings>;
+-  saveSettingsFn?: (s: ExtensionSettings) => Promise<ExtensionSettings>;
+   workerInstanceId?: string;
+ }
+ 
+@@ -88,7 +86,7 @@
+   private readonly imageFetchDeps: ImageFetchDependencies;
+   private readonly loadTokenFn: () => Promise<string | null>;
+   private readonly loadSettingsFn: () => Promise<ExtensionSettings>;
+-  private readonly saveSettingsFn: (s: ExtensionSettings) => Promise<ExtensionSettings>;
++  private readonly preparing = new Set<string>();
+ 
+   private readonly ports = new Map<string, PortConnectionRecord>();
+   private readonly inFlightJobs = new Map<string, Promise<void>>();
+@@ -117,7 +115,7 @@
+     };
+     this.loadTokenFn = deps.loadTokenFn ?? loadApiToken;
+     this.loadSettingsFn = deps.loadSettingsFn ?? loadSettings;
+-    this.saveSettingsFn = deps.saveSettingsFn ?? saveSettings;
++
+   }
+ 
+   registerPort(
+@@ -149,10 +147,21 @@
+     }
+ 
+     if (msg.type === "translate_request") {
+-      await this.handleTranslateRequest(portId, conn, msg);
++      const request = JSON.stringify([portId, msg.requestId]);
++      if (this.preparing.has(request)) return;
++      this.preparing.add(request);
++      try {
++        await this.handleTranslateRequest(portId, conn, msg);
++      } catch (err) {
++        this.safePost(portId, { type: "job_error", requestId: msg.requestId,
++          pageId: msg.pageId, epoch: msg.epoch, jobId: null, error: toStructuredError(err) });
++      } finally {
++        this.preparing.delete(request);
++      }
+       return;
+     }
+     if (msg.type === "cancel_request") {
++      this.preparing.delete(JSON.stringify([portId, msg.requestId]));
+       await this.handleCancelRequest(portId, msg);
+       return;
+     }
+@@ -192,6 +201,7 @@
+     msg: Extract<PortClientMessage, { type: "reconcile_page" }>
+   ): Promise<void> {
+     const keysToEnsure: string[] = [];
++    const missing = new Set(msg.requestIds);
+     const completedDeliveries: Array<{
+       idempotencyKey: string;
+       jobId: string | null;
+@@ -202,11 +212,12 @@
+       for (const entry of Object.values(ledger)) {
+         for (const sub of entry.subscribers) {
+           if (
+-            sub.tabId === conn.tabId &&
++            sub.tabId === conn.tabId && sub.frameId === conn.frameId &&
+             sub.pageId === msg.pageId &&
+             sub.epoch === msg.epoch &&
+             msg.requestIds.includes(sub.requestId)
+           ) {
++            missing.delete(sub.requestId);
+             sub.portId = portId;
+             sub.detached = false;
+             if (entry.state === "completed") {
+@@ -222,7 +233,7 @@
+               entry.state === "reconciling"
+             ) {
+               keysToEnsure.push(entry.idempotencyKey);
+-            } else if (entry.state === "failed" && entry.error) {
++            } else if ((entry.state === "failed" || entry.state === "cancelled") && entry.error) {
+               this.safePost(portId, {
+                 type: "job_error",
+                 requestId: sub.requestId,
+@@ -237,8 +248,13 @@
+       }
+     });
+ 
++    for (const requestId of missing) {
++      this.safePost(portId, { type: "job_error", requestId, pageId: msg.pageId,
++        epoch: msg.epoch, jobId: null, error: { category: "INTERRUPTED",
++          message: "Request not recorded before disconnect. Retry explicitly.", retryable: false } });
++    }
+     for (const item of completedDeliveries) {
+-      const cached = await this.cacheDb.get(item.idempotencyKey);
++      const cached = await this.cacheDb.get(item.idempotencyKey).catch(() => null);
+       if (cached) {
+         this.deliverPngToSubscriber(item.sub, item.jobId, cached, true);
+       } else {
+@@ -312,32 +328,18 @@
+       return;
+     }
+ 
+-    let modelFingerprint = settings.lastModelFingerprint;
+-    if (!modelFingerprint) {
+-      try {
+-        const details = await this.apiClient.getHealthDetails(settings.backendUrl, token);
+-        const cfgDetailCheck = validateOfflineSugoiConfig(
+-          settings.config,
+-          details.installed_models
+-        );
+-        if (!cfgDetailCheck.valid) {
+-          failImmediately({
+-            category: "INVALID_INPUT",
+-            message: cfgDetailCheck.errors.join("; "),
+-            retryable: false,
+-          });
+-          return;
+-        }
+-        modelFingerprint = details.model_fingerprint;
+-        settings = await this.saveSettingsFn({
+-          ...settings,
+-          lastModelFingerprint: modelFingerprint,
+-        });
+-      } catch (err) {
+-        failImmediately(toStructuredError(err));
+-        return;
+-      }
+-    }
++    // A backend restart can change the installed models between two cache reads.
++    const details = await this.apiClient.getHealthDetails(settings.backendUrl, token);
++    const modelFingerprint = details.model_fingerprint;
++    const check = validateOfflineSugoiConfig(settings.config, details.installed_models);
++    if (!check.valid || typeof modelFingerprint !== "string" || !modelFingerprint.trim()) {
++      failImmediately({ category: "INVALID_INPUT", retryable: false,
++        message: check.errors.join("; ") || "Missing backend model fingerprint" });
++      return;
++    }
++    const stillPending = () => this.ports.get(portId) === conn &&
++      this.preparing.has(JSON.stringify([portId, msg.requestId]));
++    if (!stillPending()) return;
+ 
+     const idempotencyKey = await computeIdempotencyKey(
+       acquired.bytes,
+@@ -349,7 +351,8 @@
+ 
+     // 1. Check bounded persistent IndexedDB cache first
+     try {
+-      const cached = await this.cacheDb.get(idempotencyKey);
++      const cached = await this.cacheDb.get(idempotencyKey).catch(() => null);
++      if (!stillPending()) return;
+       if (cached) {
+         this.safePost(portId, {
+           type: "job_accepted",
+@@ -392,6 +395,7 @@
+ 
+     // 2. Deduplicate against active or reconciling ledger entries
+     const decision = await mutateJobLedger((ledger) => {
++      if (!stillPending()) return null;
+       const existing = ledger[idempotencyKey];
+       const now = Date.now();
+       if (
+@@ -401,7 +405,9 @@
+           existing.state === "running" ||
+           existing.state === "reconciling")
+       ) {
+-        const dupSub = existing.subscribers.find((s) => s.requestId === msg.requestId);
++        const dupSub = existing.subscribers.find((s) =>
++          s.requestId === msg.requestId && s.tabId === conn.tabId && s.frameId === conn.frameId &&
++          s.pageId === msg.pageId && s.epoch === msg.epoch);
+         if (dupSub) {
+           dupSub.portId = portId;
+           dupSub.detached = false;
+@@ -428,7 +434,6 @@
+         endpointKind: "image",
+         modelFingerprint,
+         configHash,
+-        sourceUrl: msg.sourceUrl,
+         subscribers: [subscriber],
+         createdAt: now,
+         updatedAt: now,
+@@ -436,6 +441,7 @@
+       return { mode: "create" as const, jobId: null };
+     });
+ 
++    if (!decision) return;
+     this.safePost(portId, {
+       type: "job_accepted",
+       requestId: msg.requestId,
+@@ -540,11 +546,14 @@
+             cancelOutcome.jobId,
+             { subscriberId: cancelOutcome.subscriberId, force: false }
+           );
+-          if (res.action === "cancelled" || res.action === "cancel_requested" || res.action === "noop") {
+-            this.abortControllers.get(cancelOutcome.idempotencyKey)?.abort();
++          if (res.action !== "noop") {
++            const controller = this.abortControllers.get(cancelOutcome.idempotencyKey);
+             await mutateJobLedger((ledger) => {
+               const entry = ledger[cancelOutcome.idempotencyKey];
+-              if (entry && entry.state !== "completed") {
++              if (entry && entry.jobId === cancelOutcome.jobId && entry.state !== "completed" &&
++                  !entry.subscribers.some((s) => !s.detached)) {
++                controller?.abort();
++                entry.error = { category: "CANCELLED", message: "Job cancelled", retryable: false };
+                 entry.state = "cancelled";
+                 entry.updatedAt = Date.now();
+               }
+@@ -554,8 +563,6 @@
+       } catch {
+         // Best-effort backend cancel; stream/ledger cleanup still preserves safety
+       }
+-    } else {
+-      this.abortControllers.get(cancelOutcome.idempotencyKey)?.abort();
+     }
+   }
+ 
+@@ -607,7 +614,7 @@
+         // If local cancel aborted the fetch, finalize cleanly without retrying
+         if (structured.category === "CANCELLED" || ac.signal.aborted) {
+           const entry = (await loadJobLedger())[idempotencyKey];
+-          if (entry?.state === "cancelled") {
++          if (ac.signal.aborted || entry?.state === "cancelled") {
+             return;
+           }
+         }
+@@ -633,27 +640,24 @@
+     const ledger = await loadJobLedger();
+     const entry = ledger[idempotencyKey];
+ 
+-    let status: JobStatusResponse | null = null;
++    let status: JobStatusResponse;
+     try {
+       if (entry?.jobId) {
+-        status = await this.apiClient.getJobStatus(backendUrl, token, entry.jobId);
++        try {
++          status = await this.apiClient.getJobStatus(backendUrl, token, entry.jobId);
++        } catch (error) {
++          if (toStructuredError(error).statusCode !== 404) throw error;
++          status = await this.apiClient.getJobByKey(backendUrl, token, idempotencyKey);
++        }
+       } else {
+         status = await this.apiClient.getJobByKey(backendUrl, token, idempotencyKey);
+       }
+     } catch (err) {
+-      const s = toStructuredError(err);
+-      if (s.statusCode === 404) {
+-        return "safe_to_resubmit";
+-      }
+-      if (!s.retryable) {
+-        await this.finalizeJobFailure(idempotencyKey, s);
+-        return "handled";
+-      }
+-      return "safe_to_resubmit";
+-    }
+-
+-    if (!status) {
+-      return "safe_to_resubmit";
++      const failure = toStructuredError(err);
++      if (failure.statusCode === 404) return "safe_to_resubmit";
++      // An unavailable status endpoint is not confirmation that the job is absent.
++      await this.finalizeJobFailure(idempotencyKey, failure);
++      return "handled";
+     }
+ 
+     await this.consumeAuthoritativeJobStatus(idempotencyKey, backendUrl, token, status);
+@@ -680,7 +684,12 @@
+     let status: JobStatusResponse;
+     try {
+       if (entry.jobId) {
+-        status = await this.apiClient.getJobStatus(settings.backendUrl, token, entry.jobId);
++        try {
++          status = await this.apiClient.getJobStatus(settings.backendUrl, token, entry.jobId);
++        } catch (error) {
++          if (toStructuredError(error).statusCode !== 404) throw error;
++          status = await this.apiClient.getJobByKey(settings.backendUrl, token, idempotencyKey);
++        }
+       } else {
+         status = await this.apiClient.getJobByKey(settings.backendUrl, token, idempotencyKey);
+       }
+@@ -714,6 +723,15 @@
+     token: string,
+     status: JobStatusResponse
+   ): Promise<void> {
++    if (!status || typeof status.job_id !== "string" || !status.job_id ||
++        !["queued", "running", "completed", "failed", "cancelled"].includes(status.status) ||
++        (status.idempotency_key != null && status.idempotency_key !== idempotencyKey) ||
++        (status.endpoint_kind != null && status.endpoint_kind !== "image")) {
++      await this.finalizeJobFailure(idempotencyKey, {
++        category: "CONFLICT", message: "Backend job identity mismatch", retryable: false,
++      });
++      return;
++    }
+     await mutateJobLedger((ledger) => {
+       const entry = ledger[idempotencyKey];
+       if (!entry) return;
+@@ -739,7 +757,7 @@
+         return;
+       }
+ 
+-      const cached = await this.cacheDb.get(idempotencyKey);
++      const cached = await this.cacheDb.get(idempotencyKey).catch(() => null);
+       if (cached) {
+         await this.handleCompletedPng(idempotencyKey, status.job_id, cached, true);
+         return;
+@@ -849,6 +867,15 @@
+       return;
+     }
+ 
++    // Keep the ledger active until the cache transaction settles so late joiners
++    // are included in the final delivery snapshot.
++    if (!alreadyCached) {
++      const current = (await loadJobLedger())[idempotencyKey];
++      if (!current) return;
++      await this.cacheDb.put(idempotencyKey, pngBytes, {
++        modelFingerprint: current.modelFingerprint, configHash: current.configHash,
++      }).catch(() => false);
++    }
+     const entry = await mutateJobLedger((ledger) => {
+       const rec = ledger[idempotencyKey];
+       if (!rec) return null;
+@@ -863,15 +890,6 @@
+     });
+ 
+     if (!entry) return;
+-
+-    if (!alreadyCached) {
+-      await this.cacheDb
+-        .put(idempotencyKey, pngBytes, {
+-          modelFingerprint: entry.modelFingerprint,
+-          configHash: entry.configHash,
+-        })
+-        .catch(() => false);
+-    }
+ 
+     for (const sub of entry.subscribers) {
+       if (!sub.detached) {
+--- a/ocrmanga-extension/src/background/service-worker.ts
++++ b/ocrmanga-extension/src/background/service-worker.ts
+@@ -1,10 +1,10 @@
+ import {
+   CANONICAL_OFFLINE_SUGOI_CONFIG,
++  MAX_UPLOAD_BYTES,
+   normalizeAndValidateBackendUrl,
+   validateOfflineSugoiConfig,
+ } from "@shared/defaults";
+-import { computeConfigHash, computeIdempotencyKey } from "@shared/hash";
+-import { PORT_NAME, uint8ToBase64 } from "@shared/protocol";
++import { PORT_NAME } from "@shared/protocol";
+ import {
+   clearApiToken,
+   ensureTrustedStorageAccessLevel,
+@@ -31,17 +31,24 @@
+ const cacheDb = new ResultCacheDB();
+ const coordinator = new JobCoordinator({ apiClient, cacheDb });
+ 
+-async function syncDynamicContentScriptRegistration(): Promise<void> {
++let registrationQueue = Promise.resolve();
++function syncDynamicContentScriptRegistration(): Promise<void> {
++  registrationQueue = registrationQueue.then(updateScripts, updateScripts);
++  return registrationQueue;
++}
++
++async function updateScripts(): Promise<void> {
+   if (!chrome.scripting?.getRegisteredContentScripts || !chrome.permissions?.getAll) {
+     return;
+   }
+   const perms = await chrome.permissions.getAll();
+   const nonLoopbackOrigins = (perms.origins ?? []).filter((pattern) => {
+-    return (
+-      !pattern.startsWith("http://127.0.0.1:") &&
+-      !pattern.startsWith("http://localhost:") &&
+-      !pattern.startsWith("http://[::1]:")
+-    );
++    try {
++      const url = new URL(pattern);
++      return !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
++    } catch {
++      return false;
++    }
+   });
+ 
+   const existing = await chrome.scripting.getRegisteredContentScripts({
+@@ -84,30 +91,6 @@
+   } catch {
+     return false;
+   }
+-}
+-
+-async function buildSyntheticPngBytes(width = 96, height = 64): Promise<Uint8Array> {
+-  if (typeof OffscreenCanvas !== "undefined") {
+-    const canvas = new OffscreenCanvas(width, height);
+-    const ctx = canvas.getContext("2d");
+-    if (ctx) {
+-      ctx.fillStyle = "#ffffff";
+-      ctx.fillRect(0, 0, width, height);
+-      ctx.fillStyle = "#111111";
+-      ctx.fillRect(8, 8, width - 16, height - 16);
+-      const blob = await canvas.convertToBlob({ type: "image/png" });
+-      return new Uint8Array(await blob.arrayBuffer());
+-    }
+-  }
+-  // Fallback: minimal valid 1x1 white PNG
+-  return new Uint8Array([
+-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+-    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+-    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+-    0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f,
+-    0x00, 0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59, 0xe7, 0x00, 0x00, 0x00,
+-    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+-  ]);
+ }
+ 
+ async function handleTrustedRequest(
+@@ -244,46 +227,7 @@
+     return handleTrustedRequest({ type: "get_status" });
+   }
+ 
+-  if (req.type === "test_translate_synthetic") {
+-    const settings = await loadSettings();
+-    const token = await loadTokenOrThrow();
+-    const png = await buildSyntheticPngBytes(req.width ?? 96, req.height ?? 64);
+-    const details = await apiClient.getHealthDetails(settings.backendUrl, token);
+-    const key = await computeIdempotencyKey(
+-      png,
+-      settings.config,
+-      details.model_fingerprint,
+-      "image"
+-    );
+-    const configHash = await computeConfigHash(settings.config);
+-    const result = await apiClient.submitTranslateStream(settings.backendUrl, token, {
+-      imageBytes: png,
+-      mimeType: "image/png",
+-      config: settings.config,
+-      idempotencyKey: key,
+-    });
+-    await cacheDb.put(key, result.pngBytes, {
+-      modelFingerprint: details.model_fingerprint,
+-      configHash,
+-    });
+-    return {
+-      ok: true,
+-      jobId: result.jobId,
+-      idempotencyKey: key,
+-      resultBytes: result.pngBytes.byteLength,
+-      previewBase64: uint8ToBase64(result.pngBytes),
+-    };
+-  }
+-
+   return { ok: false, error: "Unsupported runtime request" };
+-}
+-
+-async function loadTokenOrThrow(): Promise<string> {
+-  const token = await loadApiToken();
+-  if (!token) {
+-    throw new Error("Extension is not paired with local backend token");
+-  }
+-  return token;
+ }
+ 
+ // --- Top-level synchronous MV3 listener registration ---
+@@ -320,11 +264,36 @@
+ 
+   const portId = crypto.randomUUID();
+   let validated = false;
++  let closed = false;
+   const queuedMessages: PortClientMessage[] = [];
+ 
+   port.onMessage.addListener((rawMsg: unknown) => {
++    if (closed) return;
+     const msg = rawMsg as PortClientMessage;
++    if (!msg || typeof msg.pageId !== "string" || msg.pageId.length > 512 ||
++        !Number.isSafeInteger(msg.epoch) || msg.epoch < 0 ||
++        !["translate_request", "cancel_request", "reconcile_page"].includes(msg.type) ||
++        (msg.type === "reconcile_page"
++          ? !Array.isArray(msg.requestIds) || msg.requestIds.length > 256 ||
++            msg.requestIds.some(id => typeof id !== "string" || id.length > 128)
++          : typeof msg.requestId !== "string" || msg.requestId.length > 128) ||
++        (msg.type === "translate_request" && msg.imageBase64 !== undefined &&
++          (typeof msg.imageBase64 !== "string" || msg.imageBase64.length > Math.ceil(MAX_UPLOAD_BYTES / 3) * 4)) ||
++        (msg.type === "translate_request" && msg.sourceUrl !== undefined &&
++          (typeof msg.sourceUrl !== "string" || msg.sourceUrl.length > 8192))) {
++      port.disconnect();
++      closed = true;
++      queuedMessages.length = 0;
++      void coordinator.handlePortDisconnect(portId);
++      return;
++    }
+     if (!validated) {
++      if (queuedMessages.length >= 16) {
++        closed = true;
++        queuedMessages.length = 0;
++        port.disconnect();
++        return;
++      }
+       queuedMessages.push(msg);
+       return;
+     }
+@@ -332,12 +301,15 @@
+   });
+ 
+   port.onDisconnect.addListener(() => {
++    closed = true;
++    queuedMessages.length = 0;
+     void coordinator.handlePortDisconnect(portId);
+   });
+ 
+   void (async () => {
+     try {
+       const senderMeta = await validatePortSender(port);
++      if (closed) return;
+       coordinator.registerPort(portId, port, senderMeta);
+       validated = true;
+       for (const pending of queuedMessages.splice(0, queuedMessages.length)) {
+--- a/ocrmanga-extension/src/content/client.ts
++++ b/ocrmanga-extension/src/content/client.ts
+@@ -75,16 +75,16 @@
+     }
+     const port = this.connectFn({ name: PORT_NAME });
+     this.port = port;
+-    this.reconnectDelayMs = 250;
+ 
+     port.onMessage.addListener((rawMsg: unknown) => {
++      if (this.port !== port || this.disposed) return;
++      this.reconnectDelayMs = 250;
+       this.handleServerMessage(rawMsg as PortServerMessage);
+     });
+ 
+     port.onDisconnect.addListener(() => {
+-      if (this.port === port) {
+-        this.port = null;
+-      }
++      if (this.port !== port) return;
++      this.port = null;
+       this.receiver.abortAll();
+       if (!this.disposed && this.pending.size > 0) {
+         this.scheduleReconnect();
+@@ -117,7 +117,12 @@
+       sourceUrl: params.sourceUrl,
+       imageBase64: params.imageBase64,
+     };
+-    this.connect().postMessage(msg);
++    try {
++      this.connect().postMessage(msg);
++    } catch (error) {
++      this.pending.delete(requestId);
++      throw error;
++    }
+     return requestId;
+   }
+ 
+@@ -134,8 +139,11 @@
+         epoch: req.epoch,
+       } satisfies PortClientMessage);
+     } catch {
+-      // Ignore post failure on disconnected port
+-    }
++      // Local cancellation is final even if the worker has gone away.
++    }
++    req.callbacks.onError?.({
++      category: "CANCELLED", message: "Translation request cancelled", retryable: false,
++    });
+   }
+ 
+   reconcilePending(): void {
+@@ -150,12 +158,12 @@
+ 
+     const port = this.connect();
+     for (const [pageId, requestIds] of byPage.entries()) {
+-      port.postMessage({
+-        type: "reconcile_page",
+-        pageId,
+-        epoch: this.currentEpoch,
+-        requestIds,
+-      } satisfies PortClientMessage);
++      for (let offset = 0; offset < requestIds.length; offset += 256) {
++        port.postMessage({
++          type: "reconcile_page", pageId, epoch: this.currentEpoch,
++          requestIds: requestIds.slice(offset, offset + 256),
++        } satisfies PortClientMessage);
++      }
+     }
+   }
+ 
+--- a/ocrmanga-extension/src/popup/popup.ts
++++ b/ocrmanga-extension/src/popup/popup.ts
+@@ -1,3 +1,5 @@
++import { ContentPortClient } from "../content/client";
++import { uint8ToBase64 } from "@shared/protocol";
+ import { normalizeAndValidateBackendUrl } from "@shared/defaults";
+ import type { TrustedRuntimeRequest, TrustedStatusResponse } from "@shared/types";
+ import { validateSourceUrl } from "@background/trust-validator";
+@@ -182,21 +184,40 @@
+   testTranslateBtn.disabled = true;
+   setBanner("warn", "Running authenticated synthetic translation...");
+   try {
+-    const res = await sendTrusted<{
+-      ok: boolean;
+-      error?: string;
+-      jobId?: string;
+-      resultBytes?: number;
+-      previewBase64?: string;
+-    }>({ type: "test_translate_synthetic" });
+-    if (!res.ok || !res.previewBase64) {
+-      setBanner("error", res.error || "Synthetic translation failed");
+-    } else {
+-      syntheticPreview.src = `data:image/png;base64,${res.previewBase64}`;
++    const canvas = document.createElement("canvas");
++    canvas.width = 96;
++    canvas.height = 64;
++    const ctx = canvas.getContext("2d");
++    if (!ctx) throw new Error("Canvas unavailable");
++    ctx.fillStyle = "#fff";
++    ctx.fillRect(0, 0, 96, 64);
++    ctx.fillStyle = "#111";
++    ctx.fillRect(8, 8, 80, 48);
++    const client = new ContentPortClient();
++    try {
++      const result = await new Promise<{ bytes: Uint8Array; jobId: string | null; fromCache: boolean }>(
++        (resolve, reject) => {
++          client.requestTranslation({
++            pageId: "synthetic",
++            imageBase64: canvas.toDataURL("image/png").split(",")[1],
++            callbacks: {
++              onCompleted: resolve,
++              onError: (error) => reject(new Error(error.message)),
++            },
++          });
++        }
++      );
++      syntheticPreview.src = "data:image/png;base64," + uint8ToBase64(result.bytes);
++      await syntheticPreview.decode();
+       syntheticPreview.hidden = false;
+-      setBanner("ok", `Translated synthetic PNG (${res.resultBytes} bytes, job ${res.jobId ?? "n/a"})`);
+       await refreshAll();
++      setBanner("ok", result.fromCache ? "Synthetic PNG loaded from cache" :
++        "Translated synthetic PNG, job " + (result.jobId ?? "unknown"));
++    } finally {
++      client.dispose();
+     }
++  } catch (error) {
++    setBanner("error", error instanceof Error ? error.message : "Synthetic translation failed");
+   } finally {
+     testTranslateBtn.disabled = false;
+   }
+--- a/ocrmanga-extension/src/shared/protocol.ts
++++ b/ocrmanga-extension/src/shared/protocol.ts
+@@ -56,7 +56,9 @@
+  * frames after a terminal frame, missing terminal frames, and trailing bytes.
+  */
+ export class StreamFrameParser {
+-  private buffer = new Uint8Array(0);
++  private readonly header = new Uint8Array(5);
++  private payload: Uint8Array | null = null;
++  private filled = 0;
+   private offset = 0;
+   private terminalStatus: 0 | 2 | null = null;
+   private terminalPayload: Uint8Array | null = null;
+@@ -70,72 +72,43 @@
+       return;
+     }
+ 
+-    const unread = this.buffer.byteLength - this.offset;
+-    const next = new Uint8Array(unread + chunk.byteLength);
+-    if (unread > 0) {
+-      next.set(this.buffer.subarray(this.offset), 0);
+-    }
+-    next.set(chunk, unread);
+-    this.buffer = next;
+-    this.offset = 0;
+-
+-    while (this.buffer.byteLength - this.offset >= 5) {
+-      const view = new DataView(
+-        this.buffer.buffer,
+-        this.buffer.byteOffset + this.offset,
+-        5
+-      );
+-      const status = view.getUint8(0);
+-      const expectedLength = view.getUint32(1, false);
+-
+-      if (!(status in PUBLIC_FRAME_MAX_BYTES)) {
+-        throw new StreamProtocolError(`Unknown stream frame status code: ${status}`);
+-      }
+-
+-      const cap = PUBLIC_FRAME_MAX_BYTES[status];
+-      if (expectedLength > cap) {
+-        throw new StreamProtocolError(
+-          `Stream frame status ${status} length ${expectedLength} exceeds cap ${cap}`
+-        );
+-      }
+-
+-      if (this.terminalStatus !== null) {
+-        throw new StreamProtocolError("Unexpected frame received after terminal frame");
+-      }
+-
+-      const available = this.buffer.byteLength - this.offset;
+-      if (available < 5 + expectedLength) {
+-        break;
+-      }
+-
+-      const payloadStart = this.offset + 5;
+-      const payload = this.buffer.slice(payloadStart, payloadStart + expectedLength);
+-      this.offset = payloadStart + expectedLength;
+-
+-      const typedStatus = status as StreamFrameStatus;
+-      if (typedStatus === 0 || typedStatus === 2) {
+-        this.terminalStatus = typedStatus;
++    let i = 0;
++    while (i < chunk.length) {
++      if (this.offset < 5) {
++        const n = Math.min(5 - this.offset, chunk.length - i);
++        this.header.set(chunk.subarray(i, i + n), this.offset);
++        this.offset += n;
++        i += n;
++        if (this.offset < 5) break;
++        if (this.terminalStatus !== null) throw new StreamProtocolError("Frame after terminal");
++        const status = this.header[0];
++        const length = new DataView(this.header.buffer).getUint32(1, false);
++        if (!(status in PUBLIC_FRAME_MAX_BYTES) || length > PUBLIC_FRAME_MAX_BYTES[status]) {
++          throw new StreamProtocolError("Unknown status or frame exceeds cap");
++        }
++        this.payload = new Uint8Array(length);
++      }
++      const payload = this.payload!;
++      const n = Math.min(payload.length - this.filled, chunk.length - i);
++      payload.set(chunk.subarray(i, i + n), this.filled);
++      this.filled += n;
++      i += n;
++      if (this.filled !== payload.length) break;
++      const status = this.header[0] as StreamFrameStatus;
++      this.offset = this.filled = 0;
++      this.payload = null;
++      if (status === 0 || status === 2) {
++        this.terminalStatus = status;
+         this.terminalPayload = payload;
+       }
+-
+-      onFrame?.({ status: typedStatus, payload });
+-    }
+-
+-    if (this.offset === this.buffer.byteLength) {
+-      this.buffer = new Uint8Array(0);
+-      this.offset = 0;
+-    } else if (this.offset > 64 * 1024) {
+-      this.buffer = this.buffer.slice(this.offset);
+-      this.offset = 0;
++      onFrame?.({ status, payload });
+     }
+   }
+ 
+   finish(): { status: 0 | 2; payload: Uint8Array } {
+     this.finished = true;
+-    const trailing = this.buffer.byteLength - this.offset;
+-    this.buffer = new Uint8Array(0);
+-    this.offset = 0;
+-
++    const trailing = this.offset + this.filled;
++    this.payload = null;
+     if (this.terminalStatus === null || this.terminalPayload === null) {
+       throw new StreamProtocolError("Stream ended without a terminal frame (status 0 or 2)");
+     }
+@@ -193,11 +166,7 @@
+   bytes: Uint8Array
+ ): Promise<{ width: number; height: number }> {
+   if (typeof createImageBitmap !== "function") {
+-    const dims = parsePngDimensions(bytes);
+-    if (!dims) {
+-      throw new StreamProtocolError("PNG header validation failed");
+-    }
+-    return dims;
++    throw new StreamProtocolError("Image decoder unavailable");
+   }
+   const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
+   const bitmap = await createImageBitmap(blob);
+@@ -389,6 +358,8 @@
+         throw new PortTransferError("STALE_EPOCH", "Ignoring stale epoch transfer start");
+       }
+       if (
++        !Number.isSafeInteger(msg.totalBytes) || !Number.isSafeInteger(msg.totalChunks) ||
++        msg.totalChunks > msg.totalBytes || msg.totalChunks * PORT_CHUNK_BYTES < msg.totalBytes ||
+         msg.totalBytes <= 0 ||
+         msg.totalBytes > PORT_RESULT_MAX_BYTES ||
+         msg.totalChunks <= 0 ||
+@@ -433,6 +404,11 @@
+ 
+       let decoded: Uint8Array;
+       try {
++        if (!Number.isSafeInteger(msg.chunkBytes) || msg.chunkBytes < 1 ||
++            msg.chunkBytes > PORT_CHUNK_BYTES ||
++            msg.dataBase64.length !== 4 * Math.ceil(msg.chunkBytes / 3)) {
++          throw new Error("Invalid chunk length");
++        }
+         decoded = base64ToUint8(msg.dataBase64);
+       } catch {
+         this.transfers.delete(msg.transferId);
+--- a/ocrmanga-extension/src/shared/storage.ts
++++ b/ocrmanga-extension/src/shared/storage.ts
+@@ -30,9 +30,10 @@
+   if (!isExtensionPageOrWorker()) {
+     throw new Error("Refusing privileged storage configuration outside trusted extension context");
+   }
+-  if (typeof chrome.storage?.local?.setAccessLevel === "function") {
+-    await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
++  if (typeof chrome.storage?.local?.setAccessLevel !== "function") {
++    throw new Error("Trusted local storage unavailable");
+   }
++  await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+   const sessionArea = chrome.storage?.session as
+     | (chrome.storage.SessionStorageArea & {
+         setAccessLevel?: (opts: { accessLevel: "TRUSTED_CONTEXTS" | "TRUSTED_AND_UNTRUSTED_CONTEXTS" }) => Promise<void>;
+@@ -146,6 +147,15 @@
+   return withLedgerLock(async () => {
+     const ledger = await loadJobLedger();
+     const result = await mutator(ledger);
++    // Preserve active jobs. Bound terminal history and allow a reconnect window.
++    const terminal = Object.values(ledger)
++      .filter(e => ["completed", "failed", "cancelled"].includes(e.state))
++      .sort((a, b) => b.updatedAt - a.updatedAt);
++    terminal.forEach((entry, index) => {
++      if (index >= 128 || Date.now() - entry.updatedAt > 300_000) {
++        delete ledger[entry.idempotencyKey];
++      }
++    });
+     await chrome.storage.session.set({ [LEDGER_KEY]: ledger });
+     return result;
+   });
+--- a/ocrmanga-extension/src/shared/types.ts
++++ b/ocrmanga-extension/src/shared/types.ts
+@@ -319,8 +319,7 @@
+   | { type: "reset_config" }
+   | { type: "reconcile_now" }
+   | { type: "get_cache_stats" }
+-  | { type: "clear_cache" }
+-  | { type: "test_translate_synthetic"; width?: number; height?: number };
++  | { type: "clear_cache" };
+ 
+ export interface TrustedStatusResponse {
+   ok: boolean;
+--- a/ocrmanga-extension/tests/cache-db.test.ts
++++ b/ocrmanga-extension/tests/cache-db.test.ts
+@@ -1,7 +1,7 @@
+ import { IDBFactory } from "fake-indexeddb";
+ import { describe, expect, it } from "vitest";
+ import { ResultCacheDB } from "@background/cache-db";
+-import { makeMinimalPng } from "./protocol-and-port.test";
++import { makeMinimalPng } from "./fixture";
+ 
+ describe("IndexedDB bounded LRU result cache", () => {
+   it("evicts least-recently-used entries when totalBytes exceeds maxBytes", async () => {
+--- a/ocrmanga-extension/tests/coordinator-reconciliation.test.ts
++++ b/ocrmanga-extension/tests/coordinator-reconciliation.test.ts
+@@ -1,5 +1,6 @@
+ import { IDBFactory } from "fake-indexeddb";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { BackendApiClient } from "@background/api-client";
+ import { ResultCacheDB } from "@background/cache-db";
+ import { JobCoordinator } from "@background/job-coordinator";
+ import { ContentPortClient } from "../src/content/client";
+@@ -11,7 +12,7 @@
+ import { computeIdempotencyKey } from "@shared/hash";
+ import { PORT_NAME } from "@shared/protocol";
+ import type { PortClientMessage, PortServerMessage } from "@shared/types";
+-import { makeMinimalPng } from "./protocol-and-port.test";
++import { makeMinimalPng } from "./fixture";
+ 
+ function makeFrame(status: number, payload: Uint8Array): Uint8Array {
+   const out = new Uint8Array(5 + payload.byteLength);
+@@ -105,6 +106,9 @@
+   const origWindow = globalThis.window;
+ 
+   beforeEach(() => {
++    vi.spyOn(BackendApiClient.prototype, "getHealthDetails").mockResolvedValue({
++      model_fingerprint: "fp-m1",
++    } as Awaited<ReturnType<BackendApiClient["getHealthDetails"]>>);
+     const { chromeMock } = createInMemoryChromeStorage();
+     // @ts-expect-error test harness override
+     globalThis.window = undefined;
+@@ -112,6 +116,7 @@
+   });
+ 
+   afterEach(() => {
++    vi.restoreAllMocks();
+     globalThis.chrome = origChrome;
+     globalThis.window = origWindow;
+   });
+@@ -190,7 +195,6 @@
+       decodeValidator: async () => ({ width: 16, height: 16 }),
+       loadTokenFn: async () => "tok-123",
+       loadSettingsFn: async () => settings,
+-      saveSettingsFn: async (s) => s,
+     });
+ 
+     // Seed session ledger as if sw-instance-1 was interrupted mid-stream
+@@ -254,7 +258,6 @@
+       decodeValidator: async () => ({ width: 16, height: 16 }),
+       loadTokenFn: async () => "tok-123",
+       loadSettingsFn: async () => settings,
+-      saveSettingsFn: async (s) => s,
+     });
+ 
+     await chrome.storage.session.set({
+@@ -325,7 +328,6 @@
+         ...createDefaultSettings(),
+         lastModelFingerprint: "fp-m1",
+       }),
+-      saveSettingsFn: async (s) => s,
+     });
+ 
+     const p1 = createPortPair(coord, 1);
+@@ -335,11 +337,14 @@
+ 
+     const b64 = btoa(String.fromCharCode(...inputPng));
+     const tab1Events: string[] = [];
++    let req1 = "";
++    let accepted = 0;
+     const tab2Result = new Promise<Uint8Array>((resolve, reject) => {
+-      const req1 = c1.requestTranslation({
++      req1 = c1.requestTranslation({
+         pageId: "p1",
+         imageBase64: b64,
+         callbacks: {
++          onAccepted: () => { accepted++; },
+           onCompleted: () => tab1Events.push("completed"),
+           onError: (e) => tab1Events.push(`error:${e.category}`),
+         },
+@@ -348,25 +353,30 @@
+         pageId: "p1",
+         imageBase64: b64,
+         callbacks: {
++          onAccepted: () => { accepted++; },
+           onCompleted: (res) => resolve(res.bytes),
+           onError: (e) => reject(new Error(e.message)),
+         },
+       });
+-      setTimeout(() => c1.cancelTranslation(req1), 20);
+-    });
+-
+-    await new Promise((r) => setTimeout(r, 40));
++
++    });
++
++    await vi.waitFor(() => {
++      expect(accepted).toBe(2);
++      expect(releaseBackendStream).toBeTypeOf("function");
++    });
++    c1.cancelTranslation(req1);
+     expect(postCount).toBe(1);
+     expect(cancelCalled).toBe(false);
+ 
+     releaseBackendStream();
+     const tab2Bytes = await tab2Result;
+     expect(tab2Bytes).toEqual(outputPng);
+-    expect(tab1Events).toContain("error:CANCELLED");
++    expect(tab1Events).toEqual(["error:CANCELLED"]);
+     expect(tab1Events).not.toContain("completed");
+   });
+ 
+-  it("never retries HTTP 409/401/422 and rejects >25 MB results cleanly without truncation", async () => {
++  it("never retries HTTP 409 and rejects >25 MB results cleanly without truncation", async () => {
+     const inputPng = makeMinimalPng(8, 8);
+     const b64 = btoa(String.fromCharCode(...inputPng));
+     let conflictCalls = 0;
+@@ -388,7 +398,6 @@
+         ...createDefaultSettings(),
+         lastModelFingerprint: "fp-m1",
+       }),
+-      saveSettingsFn: async (s) => s,
+     });
+ 
+     const pConflict = createPortPair(coordConflict, 10);
+@@ -423,7 +432,6 @@
+         ...createDefaultSettings(),
+         lastModelFingerprint: "fp-m1",
+       }),
+-      saveSettingsFn: async (s) => s,
+     });
+ 
+     const pCap = createPortPair(coordCap, 11);
+--- /dev/null
++++ b/ocrmanga-extension/tests/fixture.ts
+@@ -0,0 +1,19 @@
++// Header-only fixture for injected decoders. Not a real decoded image.
++export function makeMinimalPng(width = 16, height = 16): Uint8Array {
++  const png = new Uint8Array([
++    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
++    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
++    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
++    0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54,
++    0x08, 0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0x00,
++    0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59, 0xe7,
++    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
++    0xae, 0x42, 0x60, 0x82,
++  ]);
++  const view = new DataView(png.buffer);
++  view.setUint32(16, width, false);
++  view.setUint32(20, height, false);
++  return png;
++}
++
+--- a/ocrmanga-extension/tests/protocol-and-port.test.ts
++++ b/ocrmanga-extension/tests/protocol-and-port.test.ts
+@@ -18,23 +18,7 @@
+   return out;
+ }
+ 
+-export function makeMinimalPng(width = 16, height = 16): Uint8Array {
+-  const png = new Uint8Array([
+-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+-    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+-    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+-    0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54,
+-    0x08, 0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0x00,
+-    0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59, 0xe7,
+-    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+-    0xae, 0x42, 0x60, 0x82,
+-  ]);
+-  const view = new DataView(png.buffer);
+-  view.setUint32(16, width, false);
+-  view.setUint32(20, height, false);
+-  return png;
+-}
++import { makeMinimalPng } from "./fixture";
+ 
+ describe("Strict backend stream protocol and Port chunking", () => {
+   it("parses byte-split and coalesced frames cleanly", () => {
+--- /dev/null
++++ b/ocrmanga-extension/tests/reliability.test.ts
+@@ -0,0 +1,160 @@
++import { beforeEach, afterEach, expect, it, vi } from "vitest";
++import { IDBFactory } from "fake-indexeddb";
++import { BackendApiClient } from "@background/api-client";
++import { JobCoordinator } from "@background/job-coordinator";
++import { ResultCacheDB } from "@background/cache-db";
++import { createDefaultSettings, BACKEND_RESULT_MAX_BYTES } from "@shared/defaults";
++import { loadJobLedger, mutateJobLedger } from "@shared/storage";
++import { computeIdempotencyKey } from "@shared/hash";
++import type { PortServerMessage } from "@shared/types";
++import { makeMinimalPng } from "./fixture";
++
++const png = makeMinimalPng();
++const decodeValidator = async () => ({ width: 16, height: 16 });
++const request = { type: "translate_request", requestId: "r", pageId: "p", epoch: 0,
++  imageBase64: btoa(String.fromCharCode(...png)) } as const;
++const reconnect = {type:"reconcile_page" as const, requestIds:["r"], pageId:"p", epoch:0};
++const settings = {...createDefaultSettings(), lastModelFingerprint: "old"};
++let fingerprint = "old";
++let events: PortServerMessage[];
++let cache: ResultCacheDB;
++beforeEach(() => {
++  const session: Record<string, unknown> = {};
++  vi.stubGlobal("chrome", {storage:{session:{
++    get: async (k: string) => ({[k]:structuredClone(session[k])}),
++    set: async (v: object) => Object.assign(session,structuredClone(v)),
++  }}});
++  fingerprint = "old";
++  events = [];
++  cache = new ResultCacheDB({idbFactory:new IDBFactory(),decodeValidator});
++});
++afterEach(() => {cache.close(); vi.unstubAllGlobals(); vi.restoreAllMocks();});
++function worker(handler:(path:string)=>Response, id="current") {
++  const coord = new JobCoordinator({workerInstanceId:id, cacheDb:cache, decodeValidator,
++    loadTokenFn:async()=>"fixture",loadSettingsFn:async()=>settings,
++    fetchFn:async url => {
++      const path = new URL(String(url)).pathname;
++      if (path === "/health/details") return Response.json({model_fingerprint:fingerprint});
++      return handler(path);
++    }});
++  coord.registerPort(id,{postMessage:m=>events.push(m)},{tabId:1,frameId:0,origin:"https://example.org"});
++  return coord;
++}
++function frame(code=0) {
++  const bytes = code === 0 ? png : new TextEncoder().encode("failed");
++  const data = new Uint8Array(5+bytes.length);
++  data[0]=code;
++  new DataView(data.buffer).setUint32(1,bytes.length,false);
++  data.set(bytes,5);
++  return new Response(data.buffer,{headers:{"X-Job-Id":"job"}});
++}
++const terminal = () => events.filter(m=>m.type==="job_error" || m.type==="result_end");
++const waitForTerminal = () => vi.waitFor(()=>expect(terminal()).toHaveLength(1),{interval:5,timeout:800});
++it("does not repeat a lost POST when status is unavailable",async()=>{
++  const calls:string[]=[];
++  const c=worker(path=>{calls.push(path); if(path.startsWith("/translate")) throw Error("lost");
++    return new Response(null,{status:503});});
++  await c.handlePortMessage("current",request);
++  await waitForTerminal();
++  expect(calls.filter(p=>p.startsWith("/translate"))).toHaveLength(1);
++  expect(calls[1]).toMatch(/^\/jobs\/by-key\//);
++});
++it("retrieves the existing job after a lost POST response",async()=>{
++  const calls:string[]=[];
++  const c=worker(path=>{calls.push(path); if(path.startsWith("/translate")) throw Error("lost");
++    if(path.endsWith("/result")) return new Response(png.slice().buffer);
++    return Response.json({job_id:"job",status:"completed",result_available:true});});
++  await c.handlePortMessage("current",request);
++  await waitForTerminal();
++  expect(calls).toEqual(["/translate/with-form/image/stream",expect.stringMatching(/^\/jobs\/by-key\//),"/jobs/job/result"]);
++  expect(terminal()[0].type).toBe("result_end");
++});
++it("reconnects to a running job on a new worker and delivers to the same client",async()=>{
++  const key=await computeIdempotencyKey(png,settings.config,"old");
++  await mutateJobLedger(l=>{l[key]={idempotencyKey:key,jobId:"job",subscriberId:"s",workerInstanceId:"dead",
++    state:"running",endpointKind:"image",modelFingerprint:"old",configHash:"cfg",
++    subscribers:[{...request,tabId:1,frameId:0,portId:"lost",detached:true}],
++    createdAt:Date.now(),updatedAt:Date.now()};});
++  const calls:string[]=[];
++  const c=worker(path=>{calls.push(path);return path.endsWith("/stream")?frame():
++    Response.json({job_id:"job",status:"running",idempotency_key:key,endpoint_kind:"image"});});
++  await c.handlePortMessage("current",reconnect);
++  await waitForTerminal();
++  expect(calls).toEqual(["/jobs/job","/jobs/job/stream"]);
++  expect(terminal()[0].type).toBe("result_end");
++});
++it("ends an unknown reconnect explicitly",async()=>{
++  await worker(()=>frame()).handlePortMessage("current",reconnect);
++  expect(terminal()[0]).toMatchObject({type:"job_error",error:{category:"INTERRUPTED"}});
++});
++it("joins an existing job while its cache write is pending",async()=>{
++  let release!:()=>void;
++  const gate=new Promise<void>(r=>{release=r;});
++  const put=vi.spyOn(cache,"put").mockImplementation(async()=>{await gate;return false;});
++  const post=vi.fn(()=>frame());
++  const c=worker(post);
++  await c.handlePortMessage("current",request);
++  await vi.waitFor(()=>expect(put).toHaveBeenCalled(),{interval:5});
++  await c.handlePortMessage("current",{...request,requestId:"r2"});
++  release();
++  await vi.waitFor(()=>expect(terminal()).toHaveLength(2),{interval:5,timeout:400});
++  expect(post).toHaveBeenCalledTimes(1);
++  expect(Object.values(await loadJobLedger())[0].state).toBe("completed");
++});
++it("invalidates cache after a model change and reuses it for the same model",async()=>{
++  const post=vi.fn(()=>frame());
++  const c=worker(post);
++  for(const [i,fp] of ["old","old","new"].entries()){
++    events=[];fingerprint=fp;
++    await c.handlePortMessage("current",{...request,requestId:String(i)});
++    await waitForTerminal();
++  }
++  expect(post).toHaveBeenCalledTimes(2);
++});
++it.each([400,401,403,409,410,413,422])("does not retry HTTP %i",async status=>{
++  const handler=vi.fn(()=>new Response(null,{status}));
++  await worker(handler).handlePortMessage("current",request);
++  await waitForTerminal();
++  expect(terminal()[0]).toMatchObject({type:"job_error",error:{statusCode:status}});
++  expect(handler).toHaveBeenCalledTimes(1);
++});
++it("treats HTTP 200 with status 2 as terminal failure",async()=>{
++  const handler=vi.fn(()=>frame(2));
++  await worker(handler).handlePortMessage("current",request);
++  await waitForTerminal();
++  expect(terminal()[0]).toMatchObject({type:"job_error",error:{category:"SERVER_FAILURE"}});
++  expect(handler).toHaveBeenCalledTimes(1);
++  expect((await cache.getStats()).entryCount).toBe(0);
++});
++it("rejects excess result length before reading its body",async()=>{
++  const res = new Response(png.slice().buffer,{headers:{"Content-Length":String(BACKEND_RESULT_MAX_BYTES+1)}});
++  const client = new BackendApiClient({fetchFn:async()=>res,decodeValidator});
++  await expect(client.getJobResult(settings.backendUrl,"fixture","job")).rejects.toMatchObject({
++    structured:{category:"MALFORMED_STREAM"}});
++});
++it("does not attach to a job with a different authoritative key",async()=>{
++  const paths:string[]=[];
++  const c=worker(path=>{
++    paths.push(path);
++    if(path.startsWith("/translate")) throw Error("lost");
++    if(path.endsWith("/stream")) return frame();
++    return Response.json({job_id:"job",status:"running",idempotency_key:"0".repeat(64)});
++  });
++  await c.handlePortMessage("current",request);
++  await waitForTerminal();
++  expect(terminal()[0]).toMatchObject({type:"job_error",error:{category:"CONFLICT"}});
++  expect(paths).toHaveLength(2);
++});
++it("bounds terminal history without dropping a pending job",async()=>{
++  await mutateJobLedger(l=>{
++    for(let i=0;i<150;i++){
++      const key=i.toString(16).padStart(64,"0");
++      l[key]={idempotencyKey:key,jobId:"job",subscriberId:null,workerInstanceId:"dead",
++        state:i===0?"running":"completed",endpointKind:"image",modelFingerprint:"old",configHash:"cfg",
++        subscribers:[],createdAt:Date.now(),updatedAt:Date.now()};
++    }
++  });
++  const rows=Object.values(await loadJobLedger());
++  expect(rows.length).toBe(129);
++  expect(rows.some(r=>r.state==="running")).toBe(true);
++});
+--- a/ocrmanga-extension/tests/trust-and-fetcher.test.ts
++++ b/ocrmanga-extension/tests/trust-and-fetcher.test.ts
+@@ -10,7 +10,7 @@
+ } from "@background/trust-validator";
+ import { ensureTrustedStorageAccessLevel, loadApiToken, saveApiToken } from "@shared/storage";
+ import { PORT_NAME } from "@shared/protocol";
+-import { makeMinimalPng } from "./protocol-and-port.test";
++import { makeMinimalPng } from "./fixture";
+ 
+ describe("Trust boundary, SSRF/redirect fail-closed, and trusted storage", () => {
+   it("blocks private, loopback, metadata, credentialed, and non-HTTP(S) image URLs", () => {
+@@ -119,7 +119,7 @@
+         })
+       )
+       .mockResolvedValueOnce(
+-        new Response(png, {
++        new Response(png.slice().buffer, {
+           status: 200,
+           headers: { "Content-Type": "image/png" },
+         })

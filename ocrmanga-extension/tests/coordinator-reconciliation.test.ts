@@ -1,5 +1,6 @@
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BackendApiClient } from "@background/api-client";
 import { ResultCacheDB } from "@background/cache-db";
 import { JobCoordinator } from "@background/job-coordinator";
 import { ContentPortClient } from "../src/content/client";
@@ -11,7 +12,7 @@ import {
 import { computeIdempotencyKey } from "@shared/hash";
 import { PORT_NAME } from "@shared/protocol";
 import type { PortClientMessage, PortServerMessage } from "@shared/types";
-import { makeMinimalPng } from "./protocol-and-port.test";
+import { makeMinimalPng } from "./fixture";
 
 function makeFrame(status: number, payload: Uint8Array): Uint8Array {
   const out = new Uint8Array(5 + payload.byteLength);
@@ -105,6 +106,9 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
   const origWindow = globalThis.window;
 
   beforeEach(() => {
+    vi.spyOn(BackendApiClient.prototype, "getHealthDetails").mockResolvedValue({
+      model_fingerprint: "fp-m1",
+    } as Awaited<ReturnType<BackendApiClient["getHealthDetails"]>>);
     const { chromeMock } = createInMemoryChromeStorage();
     // @ts-expect-error test harness override
     globalThis.window = undefined;
@@ -112,6 +116,7 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     globalThis.chrome = origChrome;
     globalThis.window = origWindow;
   });
@@ -190,7 +195,6 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
       decodeValidator: async () => ({ width: 16, height: 16 }),
       loadTokenFn: async () => "tok-123",
       loadSettingsFn: async () => settings,
-      saveSettingsFn: async (s) => s,
     });
 
     // Seed session ledger as if sw-instance-1 was interrupted mid-stream
@@ -254,7 +258,6 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
       decodeValidator: async () => ({ width: 16, height: 16 }),
       loadTokenFn: async () => "tok-123",
       loadSettingsFn: async () => settings,
-      saveSettingsFn: async (s) => s,
     });
 
     await chrome.storage.session.set({
@@ -325,7 +328,6 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
         ...createDefaultSettings(),
         lastModelFingerprint: "fp-m1",
       }),
-      saveSettingsFn: async (s) => s,
     });
 
     const p1 = createPortPair(coord, 1);
@@ -335,11 +337,14 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
 
     const b64 = btoa(String.fromCharCode(...inputPng));
     const tab1Events: string[] = [];
+    let req1 = "";
+    let accepted = 0;
     const tab2Result = new Promise<Uint8Array>((resolve, reject) => {
-      const req1 = c1.requestTranslation({
+      req1 = c1.requestTranslation({
         pageId: "p1",
         imageBase64: b64,
         callbacks: {
+          onAccepted: () => { accepted++; },
           onCompleted: () => tab1Events.push("completed"),
           onError: (e) => tab1Events.push(`error:${e.category}`),
         },
@@ -348,25 +353,30 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
         pageId: "p1",
         imageBase64: b64,
         callbacks: {
+          onAccepted: () => { accepted++; },
           onCompleted: (res) => resolve(res.bytes),
           onError: (e) => reject(new Error(e.message)),
         },
       });
-      setTimeout(() => c1.cancelTranslation(req1), 20);
+
     });
 
-    await new Promise((r) => setTimeout(r, 40));
+    await vi.waitFor(() => {
+      expect(accepted).toBe(2);
+      expect(releaseBackendStream).toBeTypeOf("function");
+    });
+    c1.cancelTranslation(req1);
     expect(postCount).toBe(1);
     expect(cancelCalled).toBe(false);
 
     releaseBackendStream();
     const tab2Bytes = await tab2Result;
     expect(tab2Bytes).toEqual(outputPng);
-    expect(tab1Events).toContain("error:CANCELLED");
+    expect(tab1Events).toEqual(["error:CANCELLED"]);
     expect(tab1Events).not.toContain("completed");
   });
 
-  it("never retries HTTP 409/401/422 and rejects >25 MB results cleanly without truncation", async () => {
+  it("never retries HTTP 409 and rejects >25 MB results cleanly without truncation", async () => {
     const inputPng = makeMinimalPng(8, 8);
     const b64 = btoa(String.fromCharCode(...inputPng));
     let conflictCalls = 0;
@@ -388,7 +398,6 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
         ...createDefaultSettings(),
         lastModelFingerprint: "fp-m1",
       }),
-      saveSettingsFn: async (s) => s,
     });
 
     const pConflict = createPortPair(coordConflict, 10);
@@ -423,7 +432,6 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
         ...createDefaultSettings(),
         lastModelFingerprint: "fp-m1",
       }),
-      saveSettingsFn: async (s) => s,
     });
 
     const pCap = createPortPair(coordCap, 11);

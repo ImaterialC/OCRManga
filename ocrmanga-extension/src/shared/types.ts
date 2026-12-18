@@ -319,8 +319,7 @@ export type TrustedRuntimeRequest =
   | { type: "reset_config" }
   | { type: "reconcile_now" }
   | { type: "get_cache_stats" }
-  | { type: "clear_cache" }
-  | { type: "test_translate_synthetic"; width?: number; height?: number };
+  | { type: "clear_cache" };
 
 export interface TrustedStatusResponse {
   ok: boolean;

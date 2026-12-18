@@ -30,9 +30,10 @@ export async function ensureTrustedStorageAccessLevel(): Promise<void> {
   if (!isExtensionPageOrWorker()) {
     throw new Error("Refusing privileged storage configuration outside trusted extension context");
   }
-  if (typeof chrome.storage?.local?.setAccessLevel === "function") {
-    await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  if (typeof chrome.storage?.local?.setAccessLevel !== "function") {
+    throw new Error("Trusted local storage unavailable");
   }
+  await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
   const sessionArea = chrome.storage?.session as
     | (chrome.storage.SessionStorageArea & {
         setAccessLevel?: (opts: { accessLevel: "TRUSTED_CONTEXTS" | "TRUSTED_AND_UNTRUSTED_CONTEXTS" }) => Promise<void>;
@@ -146,6 +147,15 @@ export async function mutateJobLedger<T>(
   return withLedgerLock(async () => {
     const ledger = await loadJobLedger();
     const result = await mutator(ledger);
+    // Preserve active jobs. Bound terminal history and allow a reconnect window.
+    const terminal = Object.values(ledger)
+      .filter(e => ["completed", "failed", "cancelled"].includes(e.state))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    terminal.forEach((entry, index) => {
+      if (index >= 128 || Date.now() - entry.updatedAt > 300_000) {
+        delete ledger[entry.idempotencyKey];
+      }
+    });
     await chrome.storage.session.set({ [LEDGER_KEY]: ledger });
     return result;
   });

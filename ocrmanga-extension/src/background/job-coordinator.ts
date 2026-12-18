@@ -15,7 +15,6 @@ import {
   loadSettings,
   markOtherWorkersReconciling,
   mutateJobLedger,
-  saveSettings,
 } from "@shared/storage";
 import type {
   ExtensionSettings,
@@ -55,7 +54,6 @@ export interface JobCoordinatorDeps {
   decodeValidator?: ImageDecodeValidator;
   loadTokenFn?: () => Promise<string | null>;
   loadSettingsFn?: () => Promise<ExtensionSettings>;
-  saveSettingsFn?: (s: ExtensionSettings) => Promise<ExtensionSettings>;
   workerInstanceId?: string;
 }
 
@@ -88,7 +86,7 @@ export class JobCoordinator {
   private readonly imageFetchDeps: ImageFetchDependencies;
   private readonly loadTokenFn: () => Promise<string | null>;
   private readonly loadSettingsFn: () => Promise<ExtensionSettings>;
-  private readonly saveSettingsFn: (s: ExtensionSettings) => Promise<ExtensionSettings>;
+  private readonly preparing = new Set<string>();
 
   private readonly ports = new Map<string, PortConnectionRecord>();
   private readonly inFlightJobs = new Map<string, Promise<void>>();
@@ -117,7 +115,7 @@ export class JobCoordinator {
     };
     this.loadTokenFn = deps.loadTokenFn ?? loadApiToken;
     this.loadSettingsFn = deps.loadSettingsFn ?? loadSettings;
-    this.saveSettingsFn = deps.saveSettingsFn ?? saveSettings;
+
   }
 
   registerPort(
@@ -149,10 +147,21 @@ export class JobCoordinator {
     }
 
     if (msg.type === "translate_request") {
-      await this.handleTranslateRequest(portId, conn, msg);
+      const request = JSON.stringify([portId, msg.requestId]);
+      if (this.preparing.has(request)) return;
+      this.preparing.add(request);
+      try {
+        await this.handleTranslateRequest(portId, conn, msg);
+      } catch (err) {
+        this.safePost(portId, { type: "job_error", requestId: msg.requestId,
+          pageId: msg.pageId, epoch: msg.epoch, jobId: null, error: toStructuredError(err) });
+      } finally {
+        this.preparing.delete(request);
+      }
       return;
     }
     if (msg.type === "cancel_request") {
+      this.preparing.delete(JSON.stringify([portId, msg.requestId]));
       await this.handleCancelRequest(portId, msg);
       return;
     }
@@ -192,6 +201,7 @@ export class JobCoordinator {
     msg: Extract<PortClientMessage, { type: "reconcile_page" }>
   ): Promise<void> {
     const keysToEnsure: string[] = [];
+    const missing = new Set(msg.requestIds);
     const completedDeliveries: Array<{
       idempotencyKey: string;
       jobId: string | null;
@@ -202,11 +212,12 @@ export class JobCoordinator {
       for (const entry of Object.values(ledger)) {
         for (const sub of entry.subscribers) {
           if (
-            sub.tabId === conn.tabId &&
+            sub.tabId === conn.tabId && sub.frameId === conn.frameId &&
             sub.pageId === msg.pageId &&
             sub.epoch === msg.epoch &&
             msg.requestIds.includes(sub.requestId)
           ) {
+            missing.delete(sub.requestId);
             sub.portId = portId;
             sub.detached = false;
             if (entry.state === "completed") {
@@ -222,7 +233,7 @@ export class JobCoordinator {
               entry.state === "reconciling"
             ) {
               keysToEnsure.push(entry.idempotencyKey);
-            } else if (entry.state === "failed" && entry.error) {
+            } else if ((entry.state === "failed" || entry.state === "cancelled") && entry.error) {
               this.safePost(portId, {
                 type: "job_error",
                 requestId: sub.requestId,
@@ -237,8 +248,13 @@ export class JobCoordinator {
       }
     });
 
+    for (const requestId of missing) {
+      this.safePost(portId, { type: "job_error", requestId, pageId: msg.pageId,
+        epoch: msg.epoch, jobId: null, error: { category: "INTERRUPTED",
+          message: "Request not recorded before disconnect. Retry explicitly.", retryable: false } });
+    }
     for (const item of completedDeliveries) {
-      const cached = await this.cacheDb.get(item.idempotencyKey);
+      const cached = await this.cacheDb.get(item.idempotencyKey).catch(() => null);
       if (cached) {
         this.deliverPngToSubscriber(item.sub, item.jobId, cached, true);
       } else {
@@ -312,32 +328,18 @@ export class JobCoordinator {
       return;
     }
 
-    let modelFingerprint = settings.lastModelFingerprint;
-    if (!modelFingerprint) {
-      try {
-        const details = await this.apiClient.getHealthDetails(settings.backendUrl, token);
-        const cfgDetailCheck = validateOfflineSugoiConfig(
-          settings.config,
-          details.installed_models
-        );
-        if (!cfgDetailCheck.valid) {
-          failImmediately({
-            category: "INVALID_INPUT",
-            message: cfgDetailCheck.errors.join("; "),
-            retryable: false,
-          });
-          return;
-        }
-        modelFingerprint = details.model_fingerprint;
-        settings = await this.saveSettingsFn({
-          ...settings,
-          lastModelFingerprint: modelFingerprint,
-        });
-      } catch (err) {
-        failImmediately(toStructuredError(err));
-        return;
-      }
+    // A backend restart can change the installed models between two cache reads.
+    const details = await this.apiClient.getHealthDetails(settings.backendUrl, token);
+    const modelFingerprint = details.model_fingerprint;
+    const check = validateOfflineSugoiConfig(settings.config, details.installed_models);
+    if (!check.valid || typeof modelFingerprint !== "string" || !modelFingerprint.trim()) {
+      failImmediately({ category: "INVALID_INPUT", retryable: false,
+        message: check.errors.join("; ") || "Missing backend model fingerprint" });
+      return;
     }
+    const stillPending = () => this.ports.get(portId) === conn &&
+      this.preparing.has(JSON.stringify([portId, msg.requestId]));
+    if (!stillPending()) return;
 
     const idempotencyKey = await computeIdempotencyKey(
       acquired.bytes,
@@ -349,7 +351,8 @@ export class JobCoordinator {
 
     // 1. Check bounded persistent IndexedDB cache first
     try {
-      const cached = await this.cacheDb.get(idempotencyKey);
+      const cached = await this.cacheDb.get(idempotencyKey).catch(() => null);
+      if (!stillPending()) return;
       if (cached) {
         this.safePost(portId, {
           type: "job_accepted",
@@ -392,6 +395,7 @@ export class JobCoordinator {
 
     // 2. Deduplicate against active or reconciling ledger entries
     const decision = await mutateJobLedger((ledger) => {
+      if (!stillPending()) return null;
       const existing = ledger[idempotencyKey];
       const now = Date.now();
       if (
@@ -401,7 +405,9 @@ export class JobCoordinator {
           existing.state === "running" ||
           existing.state === "reconciling")
       ) {
-        const dupSub = existing.subscribers.find((s) => s.requestId === msg.requestId);
+        const dupSub = existing.subscribers.find((s) =>
+          s.requestId === msg.requestId && s.tabId === conn.tabId && s.frameId === conn.frameId &&
+          s.pageId === msg.pageId && s.epoch === msg.epoch);
         if (dupSub) {
           dupSub.portId = portId;
           dupSub.detached = false;
@@ -428,7 +434,6 @@ export class JobCoordinator {
         endpointKind: "image",
         modelFingerprint,
         configHash,
-        sourceUrl: msg.sourceUrl,
         subscribers: [subscriber],
         createdAt: now,
         updatedAt: now,
@@ -436,6 +441,7 @@ export class JobCoordinator {
       return { mode: "create" as const, jobId: null };
     });
 
+    if (!decision) return;
     this.safePost(portId, {
       type: "job_accepted",
       requestId: msg.requestId,
@@ -540,11 +546,14 @@ export class JobCoordinator {
             cancelOutcome.jobId,
             { subscriberId: cancelOutcome.subscriberId, force: false }
           );
-          if (res.action === "cancelled" || res.action === "cancel_requested" || res.action === "noop") {
-            this.abortControllers.get(cancelOutcome.idempotencyKey)?.abort();
+          if (res.action !== "noop") {
+            const controller = this.abortControllers.get(cancelOutcome.idempotencyKey);
             await mutateJobLedger((ledger) => {
               const entry = ledger[cancelOutcome.idempotencyKey];
-              if (entry && entry.state !== "completed") {
+              if (entry && entry.jobId === cancelOutcome.jobId && entry.state !== "completed" &&
+                  !entry.subscribers.some((s) => !s.detached)) {
+                controller?.abort();
+                entry.error = { category: "CANCELLED", message: "Job cancelled", retryable: false };
                 entry.state = "cancelled";
                 entry.updatedAt = Date.now();
               }
@@ -554,8 +563,6 @@ export class JobCoordinator {
       } catch {
         // Best-effort backend cancel; stream/ledger cleanup still preserves safety
       }
-    } else {
-      this.abortControllers.get(cancelOutcome.idempotencyKey)?.abort();
     }
   }
 
@@ -607,7 +614,7 @@ export class JobCoordinator {
         // If local cancel aborted the fetch, finalize cleanly without retrying
         if (structured.category === "CANCELLED" || ac.signal.aborted) {
           const entry = (await loadJobLedger())[idempotencyKey];
-          if (entry?.state === "cancelled") {
+          if (ac.signal.aborted || entry?.state === "cancelled") {
             return;
           }
         }
@@ -633,27 +640,24 @@ export class JobCoordinator {
     const ledger = await loadJobLedger();
     const entry = ledger[idempotencyKey];
 
-    let status: JobStatusResponse | null = null;
+    let status: JobStatusResponse;
     try {
       if (entry?.jobId) {
-        status = await this.apiClient.getJobStatus(backendUrl, token, entry.jobId);
+        try {
+          status = await this.apiClient.getJobStatus(backendUrl, token, entry.jobId);
+        } catch (error) {
+          if (toStructuredError(error).statusCode !== 404) throw error;
+          status = await this.apiClient.getJobByKey(backendUrl, token, idempotencyKey);
+        }
       } else {
         status = await this.apiClient.getJobByKey(backendUrl, token, idempotencyKey);
       }
     } catch (err) {
-      const s = toStructuredError(err);
-      if (s.statusCode === 404) {
-        return "safe_to_resubmit";
-      }
-      if (!s.retryable) {
-        await this.finalizeJobFailure(idempotencyKey, s);
-        return "handled";
-      }
-      return "safe_to_resubmit";
-    }
-
-    if (!status) {
-      return "safe_to_resubmit";
+      const failure = toStructuredError(err);
+      if (failure.statusCode === 404) return "safe_to_resubmit";
+      // An unavailable status endpoint is not confirmation that the job is absent.
+      await this.finalizeJobFailure(idempotencyKey, failure);
+      return "handled";
     }
 
     await this.consumeAuthoritativeJobStatus(idempotencyKey, backendUrl, token, status);
@@ -680,7 +684,12 @@ export class JobCoordinator {
     let status: JobStatusResponse;
     try {
       if (entry.jobId) {
-        status = await this.apiClient.getJobStatus(settings.backendUrl, token, entry.jobId);
+        try {
+          status = await this.apiClient.getJobStatus(settings.backendUrl, token, entry.jobId);
+        } catch (error) {
+          if (toStructuredError(error).statusCode !== 404) throw error;
+          status = await this.apiClient.getJobByKey(settings.backendUrl, token, idempotencyKey);
+        }
       } else {
         status = await this.apiClient.getJobByKey(settings.backendUrl, token, idempotencyKey);
       }
@@ -714,6 +723,15 @@ export class JobCoordinator {
     token: string,
     status: JobStatusResponse
   ): Promise<void> {
+    if (!status || typeof status.job_id !== "string" || !status.job_id ||
+        !["queued", "running", "completed", "failed", "cancelled"].includes(status.status) ||
+        (status.idempotency_key != null && status.idempotency_key !== idempotencyKey) ||
+        (status.endpoint_kind != null && status.endpoint_kind !== "image")) {
+      await this.finalizeJobFailure(idempotencyKey, {
+        category: "CONFLICT", message: "Backend job identity mismatch", retryable: false,
+      });
+      return;
+    }
     await mutateJobLedger((ledger) => {
       const entry = ledger[idempotencyKey];
       if (!entry) return;
@@ -739,7 +757,7 @@ export class JobCoordinator {
         return;
       }
 
-      const cached = await this.cacheDb.get(idempotencyKey);
+      const cached = await this.cacheDb.get(idempotencyKey).catch(() => null);
       if (cached) {
         await this.handleCompletedPng(idempotencyKey, status.job_id, cached, true);
         return;
@@ -849,6 +867,15 @@ export class JobCoordinator {
       return;
     }
 
+    // Keep the ledger active until the cache transaction settles so late joiners
+    // are included in the final delivery snapshot.
+    if (!alreadyCached) {
+      const current = (await loadJobLedger())[idempotencyKey];
+      if (!current) return;
+      await this.cacheDb.put(idempotencyKey, pngBytes, {
+        modelFingerprint: current.modelFingerprint, configHash: current.configHash,
+      }).catch(() => false);
+    }
     const entry = await mutateJobLedger((ledger) => {
       const rec = ledger[idempotencyKey];
       if (!rec) return null;
@@ -863,15 +890,6 @@ export class JobCoordinator {
     });
 
     if (!entry) return;
-
-    if (!alreadyCached) {
-      await this.cacheDb
-        .put(idempotencyKey, pngBytes, {
-          modelFingerprint: entry.modelFingerprint,
-          configHash: entry.configHash,
-        })
-        .catch(() => false);
-    }
 
     for (const sub of entry.subscribers) {
       if (!sub.detached) {

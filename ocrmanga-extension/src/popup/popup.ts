@@ -1,3 +1,5 @@
+import { ContentPortClient } from "../content/client";
+import { uint8ToBase64 } from "@shared/protocol";
 import { normalizeAndValidateBackendUrl } from "@shared/defaults";
 import type { TrustedRuntimeRequest, TrustedStatusResponse } from "@shared/types";
 import { validateSourceUrl } from "@background/trust-validator";
@@ -182,21 +184,40 @@ testTranslateBtn.addEventListener("click", async () => {
   testTranslateBtn.disabled = true;
   setBanner("warn", "Running authenticated synthetic translation...");
   try {
-    const res = await sendTrusted<{
-      ok: boolean;
-      error?: string;
-      jobId?: string;
-      resultBytes?: number;
-      previewBase64?: string;
-    }>({ type: "test_translate_synthetic" });
-    if (!res.ok || !res.previewBase64) {
-      setBanner("error", res.error || "Synthetic translation failed");
-    } else {
-      syntheticPreview.src = `data:image/png;base64,${res.previewBase64}`;
+    const canvas = document.createElement("canvas");
+    canvas.width = 96;
+    canvas.height = 64;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas unavailable");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, 96, 64);
+    ctx.fillStyle = "#111";
+    ctx.fillRect(8, 8, 80, 48);
+    const client = new ContentPortClient();
+    try {
+      const result = await new Promise<{ bytes: Uint8Array; jobId: string | null; fromCache: boolean }>(
+        (resolve, reject) => {
+          client.requestTranslation({
+            pageId: "synthetic",
+            imageBase64: canvas.toDataURL("image/png").split(",")[1],
+            callbacks: {
+              onCompleted: resolve,
+              onError: (error) => reject(new Error(error.message)),
+            },
+          });
+        }
+      );
+      syntheticPreview.src = "data:image/png;base64," + uint8ToBase64(result.bytes);
+      await syntheticPreview.decode();
       syntheticPreview.hidden = false;
-      setBanner("ok", `Translated synthetic PNG (${res.resultBytes} bytes, job ${res.jobId ?? "n/a"})`);
       await refreshAll();
+      setBanner("ok", result.fromCache ? "Synthetic PNG loaded from cache" :
+        "Translated synthetic PNG, job " + (result.jobId ?? "unknown"));
+    } finally {
+      client.dispose();
     }
+  } catch (error) {
+    setBanner("error", error instanceof Error ? error.message : "Synthetic translation failed");
   } finally {
     testTranslateBtn.disabled = false;
   }

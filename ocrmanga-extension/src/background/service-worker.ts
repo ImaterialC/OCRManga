@@ -1,10 +1,10 @@
 import {
   CANONICAL_OFFLINE_SUGOI_CONFIG,
+  MAX_UPLOAD_BYTES,
   normalizeAndValidateBackendUrl,
   validateOfflineSugoiConfig,
 } from "@shared/defaults";
-import { computeConfigHash, computeIdempotencyKey } from "@shared/hash";
-import { PORT_NAME, uint8ToBase64 } from "@shared/protocol";
+import { PORT_NAME } from "@shared/protocol";
 import {
   clearApiToken,
   ensureTrustedStorageAccessLevel,
@@ -31,17 +31,24 @@ const apiClient = new BackendApiClient();
 const cacheDb = new ResultCacheDB();
 const coordinator = new JobCoordinator({ apiClient, cacheDb });
 
-async function syncDynamicContentScriptRegistration(): Promise<void> {
+let registrationQueue = Promise.resolve();
+function syncDynamicContentScriptRegistration(): Promise<void> {
+  registrationQueue = registrationQueue.then(updateScripts, updateScripts);
+  return registrationQueue;
+}
+
+async function updateScripts(): Promise<void> {
   if (!chrome.scripting?.getRegisteredContentScripts || !chrome.permissions?.getAll) {
     return;
   }
   const perms = await chrome.permissions.getAll();
   const nonLoopbackOrigins = (perms.origins ?? []).filter((pattern) => {
-    return (
-      !pattern.startsWith("http://127.0.0.1:") &&
-      !pattern.startsWith("http://localhost:") &&
-      !pattern.startsWith("http://[::1]:")
-    );
+    try {
+      const url = new URL(pattern);
+      return !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+    } catch {
+      return false;
+    }
   });
 
   const existing = await chrome.scripting.getRegisteredContentScripts({
@@ -84,30 +91,6 @@ function isTrustedUiSender(sender: chrome.runtime.MessageSender): boolean {
   } catch {
     return false;
   }
-}
-
-async function buildSyntheticPngBytes(width = 96, height = 64): Promise<Uint8Array> {
-  if (typeof OffscreenCanvas !== "undefined") {
-    const canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext("2d");
-    if (ctx) {
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, width, height);
-      ctx.fillStyle = "#111111";
-      ctx.fillRect(8, 8, width - 16, height - 16);
-      const blob = await canvas.convertToBlob({ type: "image/png" });
-      return new Uint8Array(await blob.arrayBuffer());
-    }
-  }
-  // Fallback: minimal valid 1x1 white PNG
-  return new Uint8Array([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
-    0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f,
-    0x00, 0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59, 0xe7, 0x00, 0x00, 0x00,
-    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-  ]);
 }
 
 async function handleTrustedRequest(
@@ -244,46 +227,7 @@ async function handleTrustedRequest(
     return handleTrustedRequest({ type: "get_status" });
   }
 
-  if (req.type === "test_translate_synthetic") {
-    const settings = await loadSettings();
-    const token = await loadTokenOrThrow();
-    const png = await buildSyntheticPngBytes(req.width ?? 96, req.height ?? 64);
-    const details = await apiClient.getHealthDetails(settings.backendUrl, token);
-    const key = await computeIdempotencyKey(
-      png,
-      settings.config,
-      details.model_fingerprint,
-      "image"
-    );
-    const configHash = await computeConfigHash(settings.config);
-    const result = await apiClient.submitTranslateStream(settings.backendUrl, token, {
-      imageBytes: png,
-      mimeType: "image/png",
-      config: settings.config,
-      idempotencyKey: key,
-    });
-    await cacheDb.put(key, result.pngBytes, {
-      modelFingerprint: details.model_fingerprint,
-      configHash,
-    });
-    return {
-      ok: true,
-      jobId: result.jobId,
-      idempotencyKey: key,
-      resultBytes: result.pngBytes.byteLength,
-      previewBase64: uint8ToBase64(result.pngBytes),
-    };
-  }
-
   return { ok: false, error: "Unsupported runtime request" };
-}
-
-async function loadTokenOrThrow(): Promise<string> {
-  const token = await loadApiToken();
-  if (!token) {
-    throw new Error("Extension is not paired with local backend token");
-  }
-  return token;
 }
 
 // --- Top-level synchronous MV3 listener registration ---
@@ -320,11 +264,36 @@ chrome.runtime.onConnect.addListener((port) => {
 
   const portId = crypto.randomUUID();
   let validated = false;
+  let closed = false;
   const queuedMessages: PortClientMessage[] = [];
 
   port.onMessage.addListener((rawMsg: unknown) => {
+    if (closed) return;
     const msg = rawMsg as PortClientMessage;
+    if (!msg || typeof msg.pageId !== "string" || msg.pageId.length > 512 ||
+        !Number.isSafeInteger(msg.epoch) || msg.epoch < 0 ||
+        !["translate_request", "cancel_request", "reconcile_page"].includes(msg.type) ||
+        (msg.type === "reconcile_page"
+          ? !Array.isArray(msg.requestIds) || msg.requestIds.length > 256 ||
+            msg.requestIds.some(id => typeof id !== "string" || id.length > 128)
+          : typeof msg.requestId !== "string" || msg.requestId.length > 128) ||
+        (msg.type === "translate_request" && msg.imageBase64 !== undefined &&
+          (typeof msg.imageBase64 !== "string" || msg.imageBase64.length > Math.ceil(MAX_UPLOAD_BYTES / 3) * 4)) ||
+        (msg.type === "translate_request" && msg.sourceUrl !== undefined &&
+          (typeof msg.sourceUrl !== "string" || msg.sourceUrl.length > 8192))) {
+      port.disconnect();
+      closed = true;
+      queuedMessages.length = 0;
+      void coordinator.handlePortDisconnect(portId);
+      return;
+    }
     if (!validated) {
+      if (queuedMessages.length >= 16) {
+        closed = true;
+        queuedMessages.length = 0;
+        port.disconnect();
+        return;
+      }
       queuedMessages.push(msg);
       return;
     }
@@ -332,12 +301,15 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 
   port.onDisconnect.addListener(() => {
+    closed = true;
+    queuedMessages.length = 0;
     void coordinator.handlePortDisconnect(portId);
   });
 
   void (async () => {
     try {
       const senderMeta = await validatePortSender(port);
+      if (closed) return;
       coordinator.registerPort(portId, port, senderMeta);
       validated = true;
       for (const pending of queuedMessages.splice(0, queuedMessages.length)) {

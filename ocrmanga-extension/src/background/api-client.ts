@@ -3,6 +3,7 @@ import {
   canonicalJsonStringify,
   normalizeAndValidateBackendUrl,
 } from "@shared/defaults";
+import { readResponseBytesBounded } from "./image-fetcher";
 import { isValidIdempotencyKey } from "@shared/hash";
 import {
   type ImageDecodeValidator,
@@ -146,7 +147,7 @@ export class BackendApiClient {
   private readonly decodeValidator?: ImageDecodeValidator;
 
   constructor(deps: ApiClientDeps = {}) {
-    this.fetchFn = deps.fetchFn ?? fetch;
+    this.fetchFn = deps.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.decodeValidator = deps.decodeValidator;
   }
 
@@ -217,7 +218,11 @@ export class BackendApiClient {
       },
       jobId
     );
-    return (await res.json()) as JobStatusResponse;
+    const status = (await res.json()) as JobStatusResponse;
+    if (status?.job_id !== jobId) {
+      throw new BackendApiError({category: "CONFLICT", message: "Unexpected job ID", retryable: false});
+    }
+    return status;
   }
 
   async getJobByKey(
@@ -258,16 +263,9 @@ export class BackendApiClient {
       },
       jobId
     );
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    if (bytes.byteLength > BACKEND_RESULT_MAX_BYTES) {
-      throw new BackendApiError({
-        category: "MALFORMED_STREAM",
-        message: `Backend result (${bytes.byteLength} bytes) exceeds 32 MB limit`,
-        retryable: false,
-        jobId,
-      });
-    }
+    let bytes: Uint8Array;
     try {
+      bytes = await readResponseBytesBounded(res, BACKEND_RESULT_MAX_BYTES);
       await validateTranslatedPng(bytes, this.decodeValidator);
     } catch (err) {
       throw new BackendApiError({
@@ -351,6 +349,11 @@ export class BackendApiClient {
       }
     );
 
+    const echo = res.headers.get("x-idempotency-key");
+    if (echo !== null && echo !== params.idempotencyKey) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new BackendApiError({category:"CONFLICT",message:"Unexpected response key",retryable:false});
+    }
     return this.consumeStreamResponse(res, callbacks);
   }
 
@@ -376,6 +379,10 @@ export class BackendApiClient {
       },
       jobId
     );
+    if (res.headers.get("x-job-id") !== jobId) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new BackendApiError({category:"CONFLICT",message:"Unexpected stream job ID",retryable:false});
+    }
     return this.consumeStreamResponse(res, callbacks);
   }
 
@@ -386,7 +393,7 @@ export class BackendApiClient {
   ): Promise<Response> {
     let res: Response;
     try {
-      res = await this.fetchFn(url, init);
+      res = await this.fetchFn(url, { ...init, redirect: "error", credentials: "omit" });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         throw new BackendApiError({
@@ -451,6 +458,9 @@ export class BackendApiClient {
               parser.push(value, (f) => handleFrame(f.status, f.payload));
             }
           }
+        } catch (error) {
+          await reader.cancel().catch(() => undefined);
+          throw error;
         } finally {
           reader.releaseLock();
         }
