@@ -17,10 +17,10 @@ export default defineConfig({
     sourcemap: false,
     minify: false,
     lib: {
-      entry: fromRoot("./src/content/client.ts"),
-      name: "OCRMangaContentClient",
+      entry: fromRoot("./src/content/picker.ts"),
+      name: "OCRMangaPicker",
       formats: ["iife"],
-      fileName: () => "content/client.js",
+      fileName: () => "content/picker.js",
     },
     rollupOptions: {
       output: {

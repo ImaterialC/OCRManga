@@ -33,50 +33,17 @@ const apiClient = new BackendApiClient();
 const cacheDb = new ResultCacheDB();
 const coordinator = new JobCoordinator({ apiClient, cacheDb });
 
-let registrationQueue = Promise.resolve();
-function syncDynamicContentScriptRegistration(): Promise<void> {
-  registrationQueue = registrationQueue.then(updateScripts, updateScripts);
-  return registrationQueue;
-}
-
-async function updateScripts(): Promise<void> {
-  if (!chrome.scripting?.getRegisteredContentScripts || !chrome.permissions?.getAll) {
-    return;
-  }
-  const perms = await chrome.permissions.getAll();
-  const nonLoopbackOrigins = (perms.origins ?? []).filter((pattern) => {
-    try {
-      const url = new URL(pattern);
-      return !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-    } catch {
-      return false;
-    }
-  });
-
-  const existing = await chrome.scripting.getRegisteredContentScripts({
-    ids: [DYNAMIC_CONTENT_SCRIPT_ID],
-  });
-  if (existing.length > 0) {
-    await chrome.scripting.unregisterContentScripts({
-      ids: [DYNAMIC_CONTENT_SCRIPT_ID],
-    });
-  }
-
-  if (nonLoopbackOrigins.length > 0) {
-    await chrome.scripting.registerContentScripts([
-      {
-        id: DYNAMIC_CONTENT_SCRIPT_ID,
-        matches: nonLoopbackOrigins,
-        js: ["content/client.js"],
-        runAt: "document_idle",
-      },
-    ]);
+// Clean up the previous persistent injection. The picker is user-invoked only.
+async function removeLegacyScript(): Promise<void> {
+  const ids = [DYNAMIC_CONTENT_SCRIPT_ID];
+  if ((await chrome.scripting.getRegisteredContentScripts({ ids })).length) {
+    await chrome.scripting.unregisterContentScripts({ ids });
   }
 }
 
 async function initializeWorker(): Promise<void> {
   await ensureTrustedStorageAccessLevel();
-  await syncDynamicContentScriptRegistration().catch(() => undefined);
+  await removeLegacyScript().catch(() => undefined);
   await coordinator.reconcilePendingJobs().catch(() => undefined);
 }
 
@@ -162,15 +129,18 @@ async function handleTrustedRequest(
       throw new Error("API token is required");
     }
     const pairRes = await apiClient.pairExtension(normalizedUrl, token);
-    const details = await apiClient.getHealthDetails(normalizedUrl, token);
-    await saveApiToken(token);
+    if (!pairRes.paired || pairRes.origin !== extensionOrigin) {
+      throw new Error("Backend did not confirm this extension origin.");
+    }
+    // Pairing has succeeded even when the worker or a provider is still warming up.
     const current = await loadSettings();
+    await saveApiToken(token);
     await saveSettings({
       ...current,
       backendUrl: normalizedUrl,
       pairedOrigin: pairRes.origin,
       pairedAt: Date.now(),
-      lastModelFingerprint: pairRes.model_fingerprint || details.model_fingerprint,
+      lastModelFingerprint: pairRes.model_fingerprint || null,
     });
     return handleTrustedRequest({ type: "get_status" });
   }
@@ -266,12 +236,14 @@ async function handleTrustedRequest(
     }
     try {
       const testRes = await apiClient.testSugoiConnection(current.backendUrl, token);
+      // A fresh /health/details after a failed handshake would submit it again.
+      if (!testRes.ok) {
+        return { ok: false, error: testRes.status.error || "Sugoi test failed.", sugoiTestResult: testRes };
+      }
       const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
       return { ...st, sugoiTestResult: testRes };
     } catch (err) {
-      const msg = err instanceof BackendApiError ? err.structured.message : err instanceof Error ? err.message : String(err);
-      const st = await handleTrustedRequest({ type: "get_status" }) as TrustedStatusResponse;
-      return { ...st, ok: false, error: msg };
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -325,14 +297,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RECONCILE_ALARM_NAME) {
     void coordinator.reconcilePendingJobs();
   }
-});
-
-chrome.permissions.onAdded.addListener(() => {
-  void syncDynamicContentScriptRegistration();
-});
-
-chrome.permissions.onRemoved.addListener(() => {
-  void syncDynamicContentScriptRegistration();
 });
 
 chrome.runtime.onConnect.addListener((port) => {

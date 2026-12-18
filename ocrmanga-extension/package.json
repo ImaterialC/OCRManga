@@ -1,6 +1,6 @@
 {
   "name": "ocrmanga-extension",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "OCRManga clean-room Chrome MV3 TypeScript extension (M2 foundation)",
   "type": "module",

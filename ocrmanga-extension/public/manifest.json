@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "OCRManga Translator",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local-first Japanese-to-English manga translator using offline Sugoi & MangaOCR.",
   "icons": {
     "16": "icons/icon-16.png",

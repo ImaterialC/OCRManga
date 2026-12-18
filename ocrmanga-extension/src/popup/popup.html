@@ -7,12 +7,21 @@
 </head>
 <body class="popup-body">
   <header>
-    <h1>OCRManga Translator</h1>
+    <div class="actions" style="justify-content:space-between;align-items:baseline">
+      <h1>OCRManga Translator</h1>
+      <button id="refresh-btn" type="button">Refresh</button>
+    </div>
   </header>
 
   <div id="status-banner" class="status-banner" role="status" aria-live="polite">
     Checking local backend...
   </div>
+
+  <section class="card" aria-labelledby="reader-heading">
+    <h2 id="reader-heading">Translate one image</h2>
+    <button id="pick-btn" class="primary" type="button" disabled>Select one image</button>
+    <div class="hint" id="pick-hint">Checking site permission…</div>
+  </section>
 
   <section class="card" aria-labelledby="runtime-heading">
     <h2 id="runtime-heading">Backend &amp; Cache Status</h2>
@@ -44,6 +53,7 @@
       <span class="kv-label">Firewall</span>
       <span id="sugoi-firewall-val" class="kv-val">-</span>
     </div>
+    <div class="hint" id="sugoi-reason"></div>
     <div class="actions">
       <button id="sugoi-test-btn" type="button" disabled>Test Connection</button>
       <button id="sugoi-start-btn" type="button" disabled>Start Sugoi</button>
@@ -71,7 +81,7 @@
 
       <div class="field">
         <label for="api-token">API Token</label>
-        <span id="api-token-hint" class="hint">Stored in trusted extension storage only. Never exposed to pages.</span>
+        <span id="api-token-hint" class="hint">Open %LOCALAPPDATA%\OCRManga\api_token locally. Paste the token here only.</span>
         <div class="input-row">
           <input
             id="api-token"
@@ -106,9 +116,9 @@
   </section>
 
   <section class="card" aria-labelledby="diag-heading">
-    <h2 id="diag-heading">M2 Diagnostics</h2>
+    <h2 id="diag-heading">Diagnostics</h2>
     <div class="actions">
-      <button id="test-translate-btn" type="button">Test Synthetic Translate</button>
+      <button disabled id="test-translate-btn" type="button">Test Synthetic Translate</button>
       <button id="reconcile-btn" type="button">Reconcile Jobs</button>
       <button id="open-options-btn" type="button">Open Settings</button>
     </div>

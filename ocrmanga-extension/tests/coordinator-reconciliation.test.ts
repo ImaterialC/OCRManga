@@ -108,6 +108,7 @@ describe("JobCoordinator reconciliation, dedup, cancellation isolation, and limi
   beforeEach(() => {
     vi.spyOn(BackendApiClient.prototype, "getHealthDetails").mockResolvedValue({
       model_fingerprint: "fp-m1",
+      sugoi: { provider: "local", verified: true, cache_identity_verified: true },
     } as Awaited<ReturnType<BackendApiClient["getHealthDetails"]>>);
     const { chromeMock } = createInMemoryChromeStorage();
     // @ts-expect-error test harness override

@@ -35,6 +35,26 @@ const reconcileBtn = document.getElementById("reconcile-btn") as HTMLButtonEleme
 const openOptionsBtn = document.getElementById("open-options-btn") as HTMLButtonElement;
 const syntheticPreview = document.getElementById("synthetic-preview") as HTMLImageElement;
 
+const pickBtn = document.getElementById("pick-btn") as HTMLButtonElement;
+const pickHint = document.getElementById("pick-hint")!;
+const refreshBtn = document.getElementById("refresh-btn") as HTMLButtonElement;
+let currentStatus: TrustedStatusResponse | null = null;
+let siteGranted = false;
+
+function updatePicker(): void {
+  const details = currentStatus?.healthDetails;
+  let hint = "";
+  if (!currentStatus?.health) hint = "Run start_translator.bat, keep it open, then click Refresh.";
+  else if (!currentStatus.hasToken) hint = "Use Local Backend Pairing below to enable Test Connection.";
+  else if (!details) hint = "Check the token and refresh the backend status.";
+  else if (details.worker?.alive === false || details.status === "degraded") hint = "OCR worker (8001) unavailable. Check the server window, then refresh.";
+  else if (currentStatus.settings.config.translator.translator === "sugoi" &&
+           (!details.sugoi?.verified || !details.sugoi.cache_identity_verified)) hint = "Check Sugoi with Test Connection below.";
+  else if (!siteGranted) hint = "Use Grant Site Access below on an HTTP(S) reader tab.";
+  pickBtn.disabled = Boolean(hint);
+  pickHint.textContent = hint || "Click a loaded image on the page. Esc closes the preview.";
+}
+
 let activeTabPattern: string | null = null;
 
 function setBanner(kind: "ok" | "error" | "warn", text: string): void {
@@ -53,6 +73,12 @@ function formatMb(bytes: number): string {
 }
 
 function renderStatus(res: TrustedStatusResponse): void {
+  if (!res?.settings) {
+    setBanner("error", res?.error || "No response. Reload the extension and retry.");
+    return;
+  }
+  currentStatus = res;
+  updatePicker();
   extOriginEl.textContent = res.extensionOrigin;
   backendUrlInput.value = res.settings.backendUrl;
 
@@ -90,6 +116,10 @@ function renderStatus(res: TrustedStatusResponse): void {
   }
 
   const sugoi = res.healthDetails?.sugoi;
+  document.getElementById("sugoi-reason")!.textContent = sugoi
+    ? sugoi.error || sugoi.location_error || ""
+    : !res.hasToken ? "Pair the backend to test Sugoi."
+    : res.healthDetails ? "Sugoi status missing. Restart the updated backend." : "Waiting for backend details.";
   if (sugoi) {
     sugoiProviderEl.textContent = sugoi.provider;
     sugoiEndpointEl.textContent = sugoi.endpoint || "in-process";
@@ -116,7 +146,7 @@ function renderStatus(res: TrustedStatusResponse): void {
     sugoiReadyEl.textContent = "-";
     sugoiModelEl.textContent = "-";
     sugoiFirewallEl.textContent = "-";
-    sugoiTestBtn.disabled = true;
+    sugoiTestBtn.disabled = !res.hasToken || !res.health;
     sugoiStartBtn.disabled = true;
   }
 }
@@ -124,6 +154,8 @@ function renderStatus(res: TrustedStatusResponse): void {
 async function refreshActiveTabPermission(): Promise<void> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   activeTabPattern = null;
+  siteGranted = false;
+  updatePicker();
   grantTabBtn.disabled = true;
   revokeTabBtn.disabled = true;
 
@@ -138,6 +170,8 @@ async function refreshActiveTabPermission(): Promise<void> {
     activeTabPattern = pattern;
     const granted = await chrome.permissions.contains({ origins: [pattern] });
     tabOriginLabel.textContent = `${pattern} — ${granted ? "Granted" : "Not granted"}`;
+    siteGranted = granted;
+    updatePicker();
     grantTabBtn.disabled = granted;
     revokeTabBtn.disabled = !granted;
   } catch (err) {
@@ -151,6 +185,32 @@ async function refreshAll(): Promise<void> {
   renderStatus(status);
   await refreshActiveTabPermission();
 }
+
+refreshBtn.addEventListener("click", async () => {
+  refreshBtn.disabled = true;
+  setBanner("warn", "Checking local backend…");
+  try { await refreshAll(); }
+  catch (err) { setBanner("error", String(err)); }
+  finally { refreshBtn.disabled = false; }
+});
+
+pickBtn.addEventListener("click", async () => {
+  pickBtn.disabled = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const url = validateSourceUrl(tab?.url || "");
+    const pattern = url.protocol + "//" + url.hostname + "/*";
+    if (tab.id === undefined || pattern !== activeTabPattern ||
+        !await chrome.permissions.contains({ origins: [pattern] })) {
+      throw new Error("Tab or permission changed. Refresh and grant site access.");
+    }
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content/picker.js"] });
+    window.close();
+  } catch (err) {
+    setBanner("error", err instanceof Error ? err.message : String(err));
+    await refreshActiveTabPermission();
+  }
+});
 
 toggleTokenBtn.addEventListener("click", () => {
   const showing = apiTokenInput.type === "text";
@@ -188,7 +248,7 @@ pairForm.addEventListener("submit", async (e) => {
       backendUrl: normalizedUrl,
       apiToken: token,
     });
-    apiTokenInput.value = "";
+    if (res?.hasToken) apiTokenInput.value = "";
     renderStatus(res);
   } catch (err) {
     setBanner("error", err instanceof Error ? err.message : String(err));
@@ -276,14 +336,23 @@ sugoiTestBtn.addEventListener("click", async () => {
   setBanner("warn", "Testing Sugoi connection...");
   try {
     const res = await sendTrusted<TrustedStatusResponse>({ type: "test_sugoi_connection" });
-    renderStatus(res);
+    if (!res.settings && currentStatus?.healthDetails) {
+      const status = res.sugoiTestResult?.status;
+      renderStatus({ ...currentStatus, ok: false, error: res.error,
+        healthDetails: { ...currentStatus.healthDetails, sugoi: status } });
+    } else {
+      renderStatus(res);
+    }
     if (res.sugoiTestResult?.ok) {
-      setBanner("ok", `Sugoi ready (${res.sugoiTestResult.latency_ms} ms)`);
+      const sample = res.sugoiTestResult.sample_translation;
+      setBanner("ok", sample ? `Sugoi replied “${sample}” (${res.sugoiTestResult.latency_ms} ms)` : "Local model assets detected. Run a translation to check inference.");
     } else {
       setBanner("error", res.error || res.sugoiTestResult?.status?.error || "Sugoi test failed.");
     }
+  } catch (err) {
+    setBanner("error", err instanceof Error ? err.message : String(err));
   } finally {
-    sugoiTestBtn.disabled = false;
+    sugoiTestBtn.disabled = !currentStatus?.hasToken || !currentStatus.health;
   }
 });
 
@@ -305,9 +374,11 @@ sugoiStartBtn.addEventListener("click", async () => {
     } else {
       setBanner("error", res.error || "Start Sugoi blocked or failed.");
     }
+  } catch (err) {
+    setBanner("error", err instanceof Error ? err.message : String(err));
   } finally {
-    sugoiStartBtn.disabled = false;
+    sugoiStartBtn.disabled = !currentStatus?.hasToken || !currentStatus.healthDetails?.sugoi?.can_start;
   }
 });
 
-void refreshAll();
+void refreshAll().catch(err => setBanner("error", String(err)));

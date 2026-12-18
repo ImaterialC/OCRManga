@@ -174,6 +174,8 @@ export class BackendApiClient {
     try {
       res = await this.fetchFn(`${base}/health`, {
         method: "GET",
+        credentials: "omit",
+        redirect: "error",
         cache: "no-store",
         signal: AbortSignal.timeout(5_000),
       });
@@ -188,7 +190,11 @@ export class BackendApiClient {
       const detail = await readErrorDetail(res);
       throw new BackendApiError(mapHttpStatusToError(res.status, detail));
     }
-    return (await res.json()) as BackendHealth;
+    const health = await res.json().catch(() => null);
+    if (!["ok", "degraded"].includes(health?.status) || typeof health.auth_required !== "boolean") {
+      throw new Error("Port 8000 did not return OCRManga health. Check the running server.");
+    }
+    return health as BackendHealth;
   }
 
   async getHealthDetails(backendUrl: string, token: string): Promise<BackendHealthDetails> {
@@ -197,7 +203,7 @@ export class BackendApiClient {
       method: "GET",
       headers: this.authHeaders(token),
       cache: "no-store",
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(15_000),
     });
     return (await res.json()) as BackendHealthDetails;
   }

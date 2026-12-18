@@ -100,7 +100,9 @@ export class ContentPortClient {
     imageBase64?: string;
     callbacks: ContentJobCallbacks;
   }): string {
-    const requestId = crypto.randomUUID();
+    // crypto.randomUUID is unavailable on ordinary HTTP reader pages.
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
     const epoch = this.currentEpoch;
     this.pending.set(requestId, {
       requestId,
@@ -202,6 +204,16 @@ export class ContentPortClient {
 
   private handleServerMessage(msg: PortServerMessage): void {
     if (!msg || typeof msg.type !== "string") return;
+    // validatePortSender may fail before the worker has seen any request IDs.
+    // Finish every pending request before disconnect instead of reconnecting forever.
+    if (msg.type === "job_error" && msg.epoch === -1 && !msg.requestId &&
+        !msg.pageId && msg.error?.category === "PERMISSION") {
+      this.receiver.abortAll();
+      const requests = Array.from(this.pending.values());
+      this.pending.clear();
+      for (const request of requests) request.callbacks.onError?.(msg.error);
+      return;
+    }
     if (msg.epoch !== this.currentEpoch) {
       // Ignore stale epoch deliveries without applying to current page
       if (msg.requestId) {
@@ -270,9 +282,4 @@ export class ContentPortClient {
       }
     }
   }
-}
-
-if (typeof chrome !== "undefined" && chrome.runtime?.id && typeof document !== "undefined") {
-  // M2 minimal content Port wiring ready for granted origins; M3 adds native reader lifecycle.
-  new ContentPortClient();
 }

@@ -34,7 +34,7 @@ function worker(handler:(path:string)=>Response, id="current") {
     loadTokenFn:async()=>"fixture",loadSettingsFn:async()=>settings,
     fetchFn:async url => {
       const path = new URL(String(url)).pathname;
-      if (path === "/health/details") return Response.json({model_fingerprint:fingerprint});
+      if (path === "/health/details") return Response.json({model_fingerprint:fingerprint, sugoi:{provider:"local", verified:true, cache_identity_verified:true}});
       return handler(path);
     }});
   coord.registerPort(id,{postMessage:m=>events.push(m)},{tabId:1,frameId:0,origin:"https://example.org"});
@@ -46,7 +46,7 @@ function frame(code=0) {
   data[0]=code;
   new DataView(data.buffer).setUint32(1,bytes.length,false);
   data.set(bytes,5);
-  return new Response(data.buffer,{headers:{"X-Job-Id":"job"}});
+  return new Response(data.buffer,{headers:{"X-Job-Id":"job","X-Model-Fingerprint":fingerprint}});
 }
 const terminal = () => events.filter(m=>m.type==="job_error" || m.type==="result_end");
 const waitForTerminal = () => vi.waitFor(()=>expect(terminal()).toHaveLength(1),{interval:5,timeout:800});
@@ -157,4 +157,47 @@ it("bounds terminal history without dropping a pending job",async()=>{
   const rows=Object.values(await loadJobLedger());
   expect(rows.length).toBe(129);
   expect(rows.some(r=>r.state==="running")).toBe(true);
+});
+
+it("moves a rejected request to the fresh fingerprint once, including its subscribers", async () => {
+  let calls = 0;
+  const c = worker(() => {
+    if (++calls === 1) {
+      fingerprint = "new";
+      return Response.json({detail:{code:"model_fingerprint_mismatch", message:"changed"}},{status:409});
+    }
+    return frame();
+  });
+  await c.handlePortMessage("current", request);
+  await waitForTerminal();
+  const key = await computeIdempotencyKey(png, settings.config, "new");
+  expect(calls).toBe(2);
+  expect(terminal()[0].type).toBe("result_end");
+  expect(Object.keys(await loadJobLedger())).toEqual([key]);
+  expect(await cache.get(key)).toEqual(png);
+});
+
+it("stops if the refreshed identity changes again", async () => {
+  let calls = 0;
+  const c = worker(() => {
+    fingerprint = "change" + ++calls;
+    return Response.json({detail:{code:"model_fingerprint_mismatch", message:"changed"}},{status:409});
+  });
+  await c.handlePortMessage("current",request);
+  await waitForTerminal();
+  expect(calls).toBe(2);
+  expect(terminal()[0].type).toBe("job_error");
+});
+
+it("does not serve a cached image if the provider status is absent", async () => {
+  const c = worker(() => frame());
+  await c.handlePortMessage("current",request);
+  await waitForTerminal();
+  events = [];
+  vi.spyOn(BackendApiClient.prototype,"getHealthDetails").mockResolvedValue({
+    model_fingerprint: "old",
+  } as Awaited<ReturnType<BackendApiClient["getHealthDetails"]>>);
+  await c.handlePortMessage("current",{...request, requestId:"again"});
+  await waitForTerminal();
+  expect(terminal()[0].type).toBe("job_error");
 });

@@ -331,7 +331,12 @@ export class JobCoordinator {
     // A backend restart can change the installed models between two cache reads.
     const details = await this.apiClient.getHealthDetails(settings.backendUrl, token);
     const modelFingerprint = details.model_fingerprint;
-    if (settings.config.translator.translator === "sugoi" && details.sugoi) {
+    if (settings.config.translator.translator === "sugoi") {
+      if (!details.sugoi) {
+        failImmediately({ category: "SERVER_FAILURE", retryable: false,
+          message: "Missing Sugoi identity. Restart the updated OCRManga backend." });
+        return;
+      }
       if (details.sugoi.verified !== true || details.sugoi.cache_identity_verified !== true) {
         failImmediately({
           category: "SERVER_FAILURE",
@@ -585,7 +590,8 @@ export class JobCoordinator {
     mimeType: string,
     settings: ExtensionSettings,
     token: string,
-    modelFingerprint?: string
+    modelFingerprint?: string,
+    allowRefresh = true
   ): Promise<void> {
     let attempt = 0;
 
@@ -640,9 +646,44 @@ export class JobCoordinator {
           }
         }
 
-        // Refresh /health/details at most once on model_fingerprint_mismatch 409; never loop
-        if (structured.statusCode === 409 && structured.message.includes("model_fingerprint_mismatch")) {
-          await this.apiClient.getHealthDetails(settings.backendUrl, token).catch(() => undefined);
+        // Only a pre-admission fingerprint conflict permits one new identity.
+        if (allowRefresh && structured.statusCode === 409 &&
+            structured.message.startsWith("[model_fingerprint_mismatch]")) {
+          try {
+            const fresh = await this.apiClient.getHealthDetails(settings.backendUrl, token);
+            const fp = fresh.model_fingerprint;
+            const ready = settings.config.translator.translator !== "sugoi" ||
+              (fresh.sugoi?.verified === true && fresh.sugoi.cache_identity_verified === true);
+            if (ready && fp?.trim() && fp !== modelFingerprint &&
+                validateOfflineSugoiConfig(settings.config, fresh.installed_models).valid) {
+              const key = await computeIdempotencyKey(imageBytes, settings.config, fp);
+              const moved = await mutateJobLedger(ledger => {
+                const old = ledger[idempotencyKey];
+                // Do not replay an accepted job, or overwrite a concurrent submission.
+                if (!old || old.jobId || old.state !== "submitting" || ledger[key] ||
+                    this.inFlightJobs.has(key) || !old.subscribers.some(sub => !sub.detached)) return null;
+                delete ledger[idempotencyKey];
+                ledger[key] = { ...old, idempotencyKey: key, modelFingerprint: fp, updatedAt: Date.now() };
+                return old.subscribers;
+              });
+              if (moved) {
+                for (const sub of moved) {
+                  if (!sub.detached) this.safePost(sub.portId, {
+                    type: "job_accepted", requestId: sub.requestId, pageId: sub.pageId,
+                    epoch: sub.epoch, idempotencyKey: key, jobId: null, cached: false,
+                  });
+                }
+                const task = this.runSubmissionWithReconciliation(
+                  key, imageBytes, mimeType, settings, token, fp, false
+                ).finally(() => { this.inFlightJobs.delete(key); });
+                this.inFlightJobs.set(key, task);
+                return task;
+              }
+            }
+          } catch (refreshError) {
+            await this.finalizeJobFailure(idempotencyKey, toStructuredError(refreshError));
+            return;
+          }
           await this.finalizeJobFailure(idempotencyKey, structured);
           return;
         }
@@ -916,7 +957,7 @@ export class JobCoordinator {
       if (!current) return;
       const fpMatches =
         Boolean(current.modelFingerprint) &&
-        (observedModelFingerprint == null || observedModelFingerprint === current.modelFingerprint);
+        observedModelFingerprint === current.modelFingerprint;
       if (fpMatches) {
         await this.cacheDb.put(idempotencyKey, pngBytes, {
           modelFingerprint: current.modelFingerprint, configHash: current.configHash,

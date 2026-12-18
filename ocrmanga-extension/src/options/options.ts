@@ -71,6 +71,10 @@ async function sendTrusted<T = TrustedStatusResponse>(
 }
 
 function renderStatus(res: TrustedStatusResponse): void {
+  if (!res?.settings) {
+    setStatus("error", res?.error || "No response. Reload the extension and retry.");
+    return;
+  }
   currentStatus = res;
   extOriginEl.textContent = res.extensionOrigin;
   modelFpEl.textContent =
@@ -104,7 +108,7 @@ function renderStatus(res: TrustedStatusResponse): void {
     sugoiFirewallEl.textContent = sugoi.binds_wildcard
       ? sugoi.firewall_verified
         ? `0.0.0.0 bound — Firewall Verified`
-        : `0.0.0.0 bound — Firewall Unverified (${sugoi.firewall_blocking_rules[0] ?? sugoi.firewall_reason})`
+        : `0.0.0.0 bound — Firewall Unverified (${sugoi.firewall_blocking_rules?.[0] ?? sugoi.firewall_reason})`
       : sugoi.firewall_reason;
     const locked = new Set(sugoi.locked_fields ?? []);
     sugoiSourcesEl.textContent =
@@ -131,7 +135,7 @@ function renderStatus(res: TrustedStatusResponse): void {
     sugoiFirewallEl.textContent = "-";
     sugoiSourcesEl.textContent = "-";
     sugoiSaveBtn.disabled = !res.hasToken;
-    sugoiTestBtn.disabled = !res.hasToken;
+    sugoiTestBtn.disabled = !res.hasToken || !res.health;
     sugoiStartBtn.disabled = true;
     sugoiResetBtn.disabled = !res.hasToken;
   }
@@ -239,7 +243,7 @@ pairForm.addEventListener("submit", async (e) => {
       backendUrl: url,
       apiToken: token,
     });
-    apiTokenInput.value = "";
+    if (res?.hasToken) apiTokenInput.value = "";
     renderStatus(res);
   } catch (err) {
     setStatus("error", err instanceof Error ? err.message : String(err));
@@ -252,7 +256,7 @@ unpairBtn.addEventListener("click", async () => {
 });
 
 refreshBtn.addEventListener("click", () => {
-  void refreshAll();
+  void refreshAll().catch(err => setStatus("error", String(err)));
 });
 
 configForm.addEventListener("submit", async (e) => {
@@ -382,15 +386,23 @@ sugoiTestBtn.addEventListener("click", async () => {
   setStatus("warn", "Testing Sugoi connection...");
   try {
     const res = await sendTrusted<TrustedStatusResponse>({ type: "test_sugoi_connection" });
-    renderStatus(res);
+    if (!res.settings && currentStatus?.healthDetails) {
+      const status = res.sugoiTestResult?.status;
+      renderStatus({ ...currentStatus, ok: false, error: res.error,
+        healthDetails: { ...currentStatus.healthDetails, sugoi: status } });
+    } else {
+      renderStatus(res);
+    }
     if (res.sugoiTestResult?.ok) {
       const tr = res.sugoiTestResult.sample_translation ? ` ("${res.sugoiTestResult.sample_translation}")` : "";
       setStatus("ok", `Sugoi test passed in ${res.sugoiTestResult.latency_ms} ms${tr}.`);
     } else {
       setStatus("error", res.error || res.sugoiTestResult?.status?.error || "Sugoi connection test failed.");
     }
+  } catch (err) {
+    setStatus("error", err instanceof Error ? err.message : String(err));
   } finally {
-    sugoiTestBtn.disabled = false;
+    sugoiTestBtn.disabled = !currentStatus?.hasToken || !currentStatus.health;
   }
 });
 
@@ -412,6 +424,8 @@ sugoiStartBtn.addEventListener("click", async () => {
     } else {
       setStatus("error", res.error || "Failed to start external Sugoi service.");
     }
+  } catch (err) {
+    setStatus("error", err instanceof Error ? err.message : String(err));
   } finally {
     if (currentStatus) {
       sugoiStartBtn.disabled = !currentStatus.hasToken || !currentStatus.healthDetails?.sugoi?.can_start;
@@ -429,4 +443,4 @@ sugoiResetBtn.addEventListener("click", async () => {
   }
 });
 
-void refreshAll();
+void refreshAll().catch(err => setStatus("error", String(err)));
